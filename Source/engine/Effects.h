@@ -164,6 +164,15 @@ public:
         delay = (float) (sr * 0.25); env = 0.0f; wobPhase = 0.0;
     }
 
+    /** Clears the buffer without allocating. */
+    void reset()
+    {
+        for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f);
+        for (auto& v : lp) v = 0;
+        for (auto& v : low) v = 0;
+        env = 0.0f; active = false;
+    }
+
     void process (float* L, float* R, int n, const Params& p)
     {
         if (p.mix < 1.0e-4f && ! active) return;
@@ -243,6 +252,15 @@ public:
         for (auto& v : low) v = 0;
     }
 
+    /** Clears the tail without allocating (safe on the audio thread). */
+    void reset()
+    {
+        reverb.reset();
+        for (auto& b : pd) std::fill (b.begin(), b.end(), 0.0f);
+        for (auto& v : low) v = 0;
+        active = false;
+    }
+
     void process (float* L, float* R, int n, const Params& p)
     {
         if (p.mix < 1.0e-4f)
@@ -306,6 +324,7 @@ public:
     struct Settings
     {
         int algo = 0;
+        int enabledMask = 0x1F;   // bit b = block b is used (F, D, T, Y, R); a cleared bit skips that block
         int filterType = 0;
         float filterCutoff = 20000, filterRes = 0, filterDrive = 0, filterMix = 1, filterSpread = 0;
         DriveCrush::Params drive {};
@@ -340,6 +359,19 @@ public:
         delay.prepare (sampleRate);
         reverb.prepare (sampleRate);
         current = 0; duck = 1.0f; switching = false;
+    }
+
+    /** Clears all effect state without allocating, and starts at this algorithm (no fade). */
+    void reset (double sampleRate, int algo)
+    {
+        filter.prepare (sampleRate);       // no buffers
+        driveCrush.prepare (sampleRate);   // no buffers
+        tunnel.reset();
+        delay.reset();
+        reverb.reset();
+        current = juce::jlimit (0, kNumFxAlgos - 1, algo);
+        duck = 1.0f;
+        switching = false;
     }
 
     int currentAlgo() const { return current; }
@@ -394,6 +426,7 @@ private:
     {
         for (int b : lane)
         {
+            if ((s.enabledMask & (1 << b)) == 0) continue;
             switch (b)
             {
                 case BlockF: filter.process (L, R, n, s.filterType, s.filterCutoff, s.filterRes, s.filterDrive, s.filterMix, s.filterSpread); break;

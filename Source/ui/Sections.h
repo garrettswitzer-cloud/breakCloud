@@ -78,7 +78,7 @@ private:
 class SamplesPanel : public juce::Component
 {
 public:
-    explicit SamplesPanel (BreakCloudProcessor& p) : proc (p)
+    SamplesPanel (BreakCloudProcessor& p, ModRegistry& modRegistry) : proc (p), reg (modRegistry)
     {
         for (int i = 0; i < kNumSamples; ++i)
         {
@@ -95,7 +95,8 @@ public:
         refresh();
     }
 
-    int heightFor (int) const { return kNumSamples * 26 + 40; }
+    static constexpr int kRowH = 48;   // line 1: name, points, M S, beats; line 2: Pre, Post, effect switches
+    int heightFor (int) const { return kNumSamples * kRowH + 40; }
 
     void refresh()
     {
@@ -105,7 +106,7 @@ public:
     void resized() override
     {
         auto b = getLocalBounds().reduced (6, 4);
-        for (auto& r : rows) r->setBounds (b.removeFromTop (26));
+        for (auto& r : rows) r->setBounds (b.removeFromTop (kRowH));
         b.removeFromTop (4);
         addButton.setBounds (b.removeFromTop (26).removeFromLeft (140));
     }
@@ -116,8 +117,29 @@ private:
     public:
         Row (SamplesPanel& o, int s) : owner (o), slot (s),
               mute (o.proc, "smp" + juce::String (s + 1) + "_mute", "M", juce::Colour (0xffd04a3a)),
-              solo (o.proc, "smp" + juce::String (s + 1) + "_solo", "S", col::mod)
+              solo (o.proc, "smp" + juce::String (s + 1) + "_solo", "S", col::mod),
+              pre  (o.proc, o.reg, smpId (s, "pre"),  "PRE"),
+              post (o.proc, o.reg, smpId (s, "post"), "POST")
         {
+            tagHelp (pre, "Pre level",
+                     "Volume of this sample before the effects. It also sets how hard the sample drives "
+                     "Drive / crush and the reverb. -36 dB = off.");
+            tagHelp (post, "Post level",
+                     "Volume of this sample after its effects, tails included. Use it to balance samples "
+                     "without changing how the effects sound. -36 dB = off.");
+            addAndMakeVisible (pre);
+            addAndMakeVisible (post);
+            for (int b = 0; b < kNumFxBlocks; ++b)
+            {
+                const juce::String what (fxBlockName (b));
+                auto c = std::make_unique<ToggleChip> (o.proc, fxSwitchId ("smp" + juce::String (s + 1), b),
+                                                       juce::String (fxBlockLetter (b)), col::white);
+                tagHelp (*c, "Sample " + juce::String (s + 1) + " - " + what,
+                         "Lit = this sample goes through " + what + ". Dark = it skips it. "
+                         "The other effects and the chain order do not change.");
+                addAndMakeVisible (*c);
+                fx.push_back (std::move (c));
+            }
             name.setFont (mono (11.0f));
             name.setInterceptsMouseClicks (false, false);
             addAndMakeVisible (name);
@@ -153,13 +175,25 @@ private:
         void refresh()
         {
             const auto& info = owner.proc.slotInfo[(size_t) slot];
-            name.setText (info.used() ? info.name : juce::String ("empty - drop a file"), juce::dontSendNotification);
-            name.setColour (juce::Label::textColourId, info.used() ? col::text : col::dim);
+            if (info.missing)
+            {
+                name.setText ("missing: " + info.name + " - drop the file here", juce::dontSendNotification);
+                name.setColour (juce::Label::textColourId, juce::Colour (0xffd04a3a));
+                name.setTooltip (info.file.getFullPathName());
+            }
+            else
+            {
+                name.setText (info.used() ? info.name : juce::String ("empty - drop a file"), juce::dontSendNotification);
+                name.setColour (juce::Label::textColourId, info.used() ? col::text : col::dim);
+            }
             beats.setVisible (info.used());
-            remove.setVisible (info.used());
+            remove.setVisible (info.used() || info.missing);
             mute.setVisible (info.used());
             solo.setVisible (info.used());
             pts.setVisible (info.used());
+            pre.setVisible (info.used());
+            post.setVisible (info.used());
+            for (auto& c : fx) c->setVisible (info.used());
             pts.setText (juce::String (info.cloudPoints) + " pts  " + juce::String (info.msPerPoint, 1) + " ms",
                          juce::dontSendNotification);
             beats.setValue (owner.proc.slotBeats[(size_t) slot].load(), juce::dontSendNotification);
@@ -169,10 +203,12 @@ private:
         {
             const bool heard = owner.proc.vis.slotAudible[(size_t) slot].load() != 0;
             g.setColour (col::sample (slot).withAlpha (owner.proc.slotInfo[(size_t) slot].used() ? (heard ? 1.0f : 0.3f) : 0.25f));
-            g.fillRect (2, getHeight() / 2 - 4, 8, 8);
+            g.fillRect (2, 13 - 4, 8, 8);
             g.setColour (col::dim);
             g.setFont (mono (10.0f));
-            g.drawText ("S" + juce::String (slot + 1), 14, 0, 22, getHeight(), juce::Justification::centredLeft);
+            g.drawText ("S" + juce::String (slot + 1), 14, 0, 22, 26, juce::Justification::centredLeft);
+            g.setColour (col::line);
+            g.fillRect (0, getHeight() - 1, getWidth(), 1);
             if (dragOver)
             {
                 g.setColour (col::white.withAlpha (0.4f));
@@ -182,7 +218,19 @@ private:
 
         void resized() override
         {
-            auto b = getLocalBounds();
+            auto all = getLocalBounds();
+            auto line2 = all.removeFromBottom (getHeight() - 26).withTrimmedBottom (3);
+            auto b = all;
+            line2.removeFromLeft (38);
+            for (int i = kNumFxBlocks - 1; i >= 0; --i)
+            {
+                fx[(size_t) i]->setBounds (line2.removeFromRight (18).reduced (1, 2));
+            }
+            line2.removeFromRight (6);
+            const int half = line2.getWidth() / 2;
+            pre.setBounds (line2.removeFromLeft (half - 4));
+            line2.removeFromLeft (8);
+            post.setBounds (line2);
             b.removeFromLeft (38);
             remove.setBounds (b.removeFromRight (22).reduced (0, 3));
             b.removeFromRight (4);
@@ -214,6 +262,8 @@ private:
         juce::Slider beats;
         juce::TextButton remove;
         ToggleChip mute, solo;
+        LevelSlider pre, post;
+        std::vector<std::unique_ptr<ToggleChip>> fx;
         bool dragOver = false;
     };
 
@@ -230,6 +280,7 @@ private:
     }
 
     BreakCloudProcessor& proc;
+    ModRegistry& reg;
     std::vector<std::unique_ptr<Row>> rows;
     juce::TextButton addButton;
     std::unique_ptr<juce::FileChooser> chooser;
@@ -440,7 +491,7 @@ public:
         : proc (p), key (k), title (t), chip (chipColour), relayout (std::move (onLayout))
     {
         if (kind == Kind::Params)  { grid = std::make_unique<ParamGrid> (p, reg, key); body = grid.get(); }
-        if (kind == Kind::Samples) { samples = std::make_unique<SamplesPanel> (p); body = samples.get(); }
+        if (kind == Kind::Samples) { samples = std::make_unique<SamplesPanel> (p, reg); body = samples.get(); }
         if (kind == Kind::Matrix)  { matrix = std::make_unique<MatrixPanel> (p, reg); body = matrix.get(); }
         if (kind == Kind::Chain)   { chain = std::make_unique<ChainPanel> (p, reg); body = chain.get(); }
         addChildComponent (body);
@@ -452,6 +503,17 @@ public:
             soloChip = std::make_unique<ToggleChip> (p, phId (i, "solo"), "S", col::mod);
             addAndMakeVisible (*muteChip);
             addAndMakeVisible (*soloChip);
+            for (int b = 0; b < kNumFxBlocks; ++b)
+            {
+                const juce::String what (fxBlockName (b));
+                auto c = std::make_unique<ToggleChip> (p, fxSwitchId ("ph" + juce::String (i + 1), b),
+                                                       juce::String (fxBlockLetter (b)), col::white);
+                tagHelp (*c, "Playhead " + juce::String (i + 1) + " - " + what,
+                         "Lit = grains from this playhead go through " + what + ". Dark = they skip it. "
+                         "A grain skips a block when its sample or its playhead skips it.");
+                addAndMakeVisible (*c);
+                fxChips.push_back (std::move (c));
+            }
         }
 
         if (kind != Kind::Samples)
@@ -546,6 +608,8 @@ public:
         {
             soloChip->setBounds (getWidth() - 84, 4, 22, kHeader - 8);
             muteChip->setBounds (getWidth() - 108, 4, 22, kHeader - 8);
+            for (int b = 0; b < (int) fxChips.size(); ++b)
+                fxChips[(size_t) b]->setBounds (140 + b * 18, 5, 16, kHeader - 10);
         }
         body->setBounds (0, kHeader, getWidth(), getHeight() - kHeader);
     }
@@ -579,6 +643,7 @@ private:
     std::unique_ptr<MatrixPanel> matrix;
     std::unique_ptr<ChainPanel> chain;
     std::unique_ptr<ToggleChip> muteChip, soloChip;
+    std::vector<std::unique_ptr<ToggleChip>> fxChips;   // playheads: F D T Y R switches in the header
     juce::TextButton reset;
 };
 

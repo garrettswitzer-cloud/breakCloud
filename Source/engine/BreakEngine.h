@@ -27,6 +27,10 @@ using SlotBeats = std::array<std::atomic<int>, kNumSamples>;
 class BreakEngine
 {
 public:
+    /** Effect routes: each sample slot + effect switch combination gets its own FxChain,
+        so a sample or playhead can skip single effects, and Post works after the effects. */
+    static constexpr int kMaxRoutes = 10;
+
     void prepare (double sampleRate, int maxBlock, juce::AudioProcessorValueTreeState& apvts,
                   VisualState& vis, const SlotBeats& slotBeats, std::atomic<int>& auditionRequest);
     void process (juce::AudioBuffer<float>& out, const juce::MidiBuffer& midi, SampleSet* set, const HostTime& host);
@@ -50,6 +54,10 @@ private:
     int slotOf (const SampleSet& set, const SampleData* sd) const;
     void publish (SampleSet* set);
     void updateSoloMute (const SampleSet* set, int len);
+    void updateFxMasks();
+    int routeFor (int slot, int mask, int len);
+    static float dbToGainOrSilent (float db) { return db <= -35.9f ? 0.0f : juce::Decibels::decibelsToGain (db); }
+    int slotOfSample (const SampleSet* set, const SampleData* sd) const { return set != nullptr ? slotOf (*set, sd) : 0; }
     FxChain::Settings fxSettings() const;
 
     double sr = 44100.0;
@@ -58,7 +66,24 @@ private:
     ModMatrix matrix;
     std::array<Lfo, kNumLfos> lfos;
     std::array<Playhead, kNumPlayheads> heads;
-    FxChain fx;
+    struct Route
+    {
+        bool active = false, used = false;
+        int slot = -1, mask = 0x1F;
+        float silentSec = 0.0f, postGain = 1.0f;
+        FxChain chain;
+        float L[kChunk] {}, R[kChunk] {};
+    };
+    std::array<Route, kMaxRoutes> routes;
+    std::array<int, kNumSamples> sampleMask {};
+    std::array<int, kNumPlayheads> headMask {};
+    std::array<juce::AudioParameterBool*, kNumSamples * kNumFxBlocks> smpFx {};
+    std::array<juce::AudioParameterBool*, kNumPlayheads * kNumFxBlocks> phFx {};
+    std::array<int, kNumSamples> iPre {}, iPost {};
+    std::array<float, kNumSamples> preGain {};
+    SlotGains auditionGains {};
+    bool routeOverflow = false;
+    bool firstGainUpdate = true;   // the first chunk after prepare starts at the target gains (no fade from 1)
     Voice audition;
     std::atomic<int>* auditionRequest = nullptr;
     juce::Random rng;
@@ -93,6 +118,7 @@ private:
 
     juce::AudioParameterChoice* quantize = nullptr;
     juce::AudioParameterChoice* runMode = nullptr;
+    juce::AudioParameterChoice* noteMode = nullptr;
     juce::AudioParameterBool* snap = nullptr;
     std::array<juce::AudioParameterChoice*, kNumLfos> lfoShape {}, lfoSync {};
     std::array<juce::AudioParameterChoice*, kNumPlayheads> phSource {};

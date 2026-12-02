@@ -48,9 +48,19 @@ static juce::AudioBuffer<float> makeBreak (double sr, double bpm)
     return b;
 }
 
+int runSensitivity();
+int runLoadingTests();
+int runRoutingTests();
+
 int main (int argc, char** argv)
 {
     juce::ScopedJuceInitialiser_GUI init;
+    if (argc > 1 && juce::String (argv[1]) == "--sens")
+        return runSensitivity() == 0 ? 0 : 1;
+    if (argc > 1 && juce::String (argv[1]) == "--load")
+        return runLoadingTests() == 0 ? 0 : 1;
+    if (argc > 1 && juce::String (argv[1]) == "--route")
+        return runRoutingTests() == 0 ? 0 : 1;
     constexpr double sr = 48000.0;
     constexpr int block = 256;
 
@@ -82,6 +92,11 @@ int main (int argc, char** argv)
     // Make it lively: two playheads, physics on, attractor on
     auto set = [&] (const char* id, float v) { auto* p = proc->apvts.getParameter (id); p->setValueNotifyingHost (p->convertTo0to1 (v)); };
     set ("ph2_level", 0.8f); set ("turbulence", 0.4f); set ("attract", 0.5f); set ("break", 0.6f); set ("amen", 0.8f);
+    // The matrix starts empty (0.4.1). Route LFO 1 to PH1 Probe Y here, to test the live modulation display.
+    if (auto* src = proc->apvts.getParameter ("mod1_src")) src->setValueNotifyingHost (src->convertTo0to1 ((float) bc::SrcLfo1));
+    if (auto* dst = proc->apvts.getParameter ("mod1_dst")) dst->setValueNotifyingHost (dst->convertTo0to1 ((float) (bc::destinationIds().indexOf ("ph1_y") + 1)));
+    set ("mod1_amt", 0.25f);
+    set ("kick", 0.5f); set ("ph2_jump", 1.0f);
     set ("ph2_voices", 4.0f); set ("ph2_spray", 0.3f); set ("ph2_catch", 0.12f);
     if (auto* src = proc->apvts.getParameter ("ph1_source")) src->setValueNotifyingHost (src->convertTo0to1 (1.0f)); // PH1 plays S1 only
 
@@ -196,6 +211,10 @@ int main (int argc, char** argv)
 
     // UI snapshot (needs a display; under CI use xvfb-run)
     proc->apvts.state.setProperty ("uiOpen", juce::SystemStats::getEnvironmentVariable ("BC_OPEN", "samples,global,ph1"), nullptr);
+    // Picture options: BC_CLOUD=0 hides the cloud, BC_EXTRA=n adds n more samples (to see the sample view with many)
+    proc->apvts.state.setProperty ("cloudVisible", juce::SystemStats::getEnvironmentVariable ("BC_CLOUD", "1") != "0", nullptr);
+    for (int i = 0; i < juce::SystemStats::getEnvironmentVariable ("BC_EXTRA", "0").getIntValue(); ++i)
+        proc->setSlotFile (2 + i, i % 2 == 0 ? input : input2, true);
     if (auto* ed = proc->createEditor())
     {
         std::unique_ptr<juce::AudioProcessorEditor> editor (dynamic_cast<juce::AudioProcessorEditor*> (ed));
@@ -216,6 +235,7 @@ int main (int argc, char** argv)
     const bool ok = ok4 && finite && rms > 0.005 && maxColl > 0.0f && maxMove > 0.001f
                     && maxVoicesSeen > 1 && maxModDelta > 0.05f && (loaded < 2 || slot2Played)
                     && playPtSeen > totalBlocks / 2 && lfo4Values.size() > 4 && fxPeak > 0.01f && fxPeak < 4.0f;
-    std::printf (ok ? "PASS\n" : "FAIL\n");
-    return ok ? 0 : 1;
+    const int sensFails = runSensitivity() + runLoadingTests() + runRoutingTests();
+    std::printf (ok && sensFails == 0 ? "PASS\n" : "FAIL\n");
+    return ok && sensFails == 0 ? 0 : 1;
 }

@@ -57,6 +57,18 @@ void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTree
     driveType = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("driveType"));
     for (int i = 0; i < kNumSamples; ++i)
     {
+        iPre[(size_t) i] = idx (smpId (i, "pre"));
+        iPost[(size_t) i] = idx (smpId (i, "post"));
+        for (int b = 0; b < kNumFxBlocks; ++b)
+            smpFx[(size_t) (i * kNumFxBlocks + b)] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (fxSwitchId ("smp" + juce::String (i + 1), b)));
+    }
+    for (int i = 0; i < kNumPlayheads; ++i)
+        for (int b = 0; b < kNumFxBlocks; ++b)
+            phFx[(size_t) (i * kNumFxBlocks + b)] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (fxSwitchId ("ph" + juce::String (i + 1), b)));
+    preGain.fill (1.0f);
+    firstGainUpdate = true;
+    for (int i = 0; i < kNumSamples; ++i)
+    {
         smpMute[(size_t) i] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("smp" + juce::String (i + 1) + "_mute"));
         smpSolo[(size_t) i] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("smp" + juce::String (i + 1) + "_solo"));
     }
@@ -72,10 +84,15 @@ void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTree
 
     quantize = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("quantize"));
     runMode  = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("runMode"));
+    noteMode = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("noteMode"));
     snap     = dynamic_cast<juce::AudioParameterBool*>   (apvts.getParameter ("snap"));
 
     for (auto& h : heads) h.prepare (sr);
-    fx.prepare (sr);
+    for (auto& r : routes)
+    {
+        r.chain.prepare (sr);   // allocates the delay and reverb buffers of every route here, never on the audio thread
+        r.active = false;
+    }
     audition.prepare (juce::jmax (1, (int) (0.004 * sr)));
     std::fill (std::begin (noteToHead), std::end (noteToHead), -1);
     candCount.fill (0);
@@ -126,19 +143,38 @@ void BreakEngine::updateSoloMute (const SampleSet* set, int len)
         anyHeadSolo = anyHeadSolo || phSolo[(size_t) i]->get();
 
     for (int i = 0; i < kNumSamples; ++i)
-        slotAudible[(size_t) i] = ! smpMute[(size_t) i]->get() && (! anySampleSolo || smpSolo[(size_t) i]->get());
+        slotAudible[(size_t) i] = ! smpMute[(size_t) i]->get() && (! anySampleSolo || smpSolo[(size_t) i]->get())
+                                  && p (iPre[(size_t) i]) > -35.9f;   // Pre at -36 dB = off, like mute
     for (int i = 0; i < kNumPlayheads; ++i)
         headAudible[(size_t) i] = ! phMute[(size_t) i]->get() && (! anyHeadSolo || phSolo[(size_t) i]->get());
 
-    // Linear gain ramps (about 3 ms from 0 to 1), so solo / mute do not click
-    const float maxStep = (float) len / 128.0f;
+    // Linear gain ramps (about 3 ms from 0 to 1), so solo / mute do not click.
+    // The first chunk after prepare starts at the target (a sample muted in a saved session must not blip).
+    const float maxStep = firstGainUpdate ? 1.0f : (float) len / 128.0f;
+    if (firstGainUpdate)
+    {
+        for (int i = 0; i < kNumSamples; ++i)
+        {
+            preGain[(size_t) i]  = dbToGainOrSilent (p (iPre[(size_t) i]));
+            slotGain[(size_t) i] = slotAudible[(size_t) i] ? 1.0f : 0.0f;
+        }
+        for (int h = 0; h < kNumPlayheads; ++h)
+            headGain[(size_t) h] = headAudible[(size_t) h] ? 1.0f : 0.0f;
+    }
+    firstGainUpdate = false;
     std::array<float, kNumSamples> s0 {}, s1 {};
     for (int i = 0; i < kNumSamples; ++i)
     {
-        s0[(size_t) i] = slotGain[(size_t) i];
+        // Mute / solo ramp, times the Pre level (ramped from the last chunk's value)
+        const float pre0 = preGain[(size_t) i];
+        const float preDb = p (iPre[(size_t) i]);
+        preGain[(size_t) i] = dbToGainOrSilent (preDb);
+        s0[(size_t) i] = slotGain[(size_t) i] * pre0;
         const float target = slotAudible[(size_t) i] ? 1.0f : 0.0f;
         slotGain[(size_t) i] += juce::jlimit (-maxStep, maxStep, target - slotGain[(size_t) i]);
-        s1[(size_t) i] = slotGain[(size_t) i];
+        s1[(size_t) i] = slotGain[(size_t) i] * preGain[(size_t) i];
+        auditionGains.start[i] = pre0;
+        auditionGains.end[i] = preGain[(size_t) i];
     }
     for (int h = 0; h < kNumPlayheads; ++h)
     {
@@ -151,6 +187,52 @@ void BreakEngine::updateSoloMute (const SampleSet* set, int len)
             chunkGains[(size_t) h].end[i]   = s1[(size_t) i] * headGain[(size_t) h];
         }
     }
+}
+
+void BreakEngine::updateFxMasks()
+{
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        int m = 0;
+        for (int b = 0; b < kNumFxBlocks; ++b)
+            if (smpFx[(size_t) (i * kNumFxBlocks + b)]->get()) m |= 1 << b;
+        sampleMask[(size_t) i] = m;
+    }
+    for (int i = 0; i < kNumPlayheads; ++i)
+    {
+        int m = 0;
+        for (int b = 0; b < kNumFxBlocks; ++b)
+            if (phFx[(size_t) (i * kNumFxBlocks + b)]->get()) m |= 1 << b;
+        headMask[(size_t) i] = m;
+    }
+}
+
+int BreakEngine::routeFor (int slot, int mask, int len)
+{
+    for (int r = 0; r < kMaxRoutes; ++r)
+        if (routes[(size_t) r].active && routes[(size_t) r].slot == slot && routes[(size_t) r].mask == mask)
+            return r;
+
+    for (int r = 0; r < kMaxRoutes; ++r)
+    {
+        auto& rt = routes[(size_t) r];
+        if (rt.active) continue;
+        rt.chain.reset (sr, (int) std::lround (p (iFxAlgo)));   // clears the old state, no allocation
+        rt.active = true;
+        rt.slot = slot;
+        rt.mask = mask;
+        rt.silentSec = 0.0f;
+        rt.postGain = dbToGainOrSilent (p (iPost[(size_t) slot]));
+        std::fill (rt.L, rt.L + len, 0.0f);
+        std::fill (rt.R, rt.R + len, 0.0f);
+        return r;
+    }
+
+    // Pool full: share a route of the same sample (or any route). Rare: needs more than 10 combinations at once.
+    routeOverflow = true;
+    for (int r = 0; r < kMaxRoutes; ++r)
+        if (routes[(size_t) r].slot == slot) return r;
+    return 0;
 }
 
 FxChain::Settings BreakEngine::fxSettings() const
@@ -189,8 +271,11 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
         lastSet = set;
     }
 
-    const int mode = runMode->getIndex();
-    if (mode == 1 && host.playing && host.hasPpq)
+    // Transport mode needs a host transport. Without one (standalone app, test) it runs freely.
+    int mode = runMode->getIndex();
+    if (mode == 1 && ! host.hasPpq)
+        mode = 0;
+    if (mode == 1 && host.playing)
         beatPos = host.ppq;
 
     auto midiIt = midi.begin();
@@ -259,28 +344,74 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
         float* r = R != nullptr ? R + start : monoR;
         if (R == nullptr) std::fill (monoR, monoR + len, 0.0f);
 
+        // 1. Voices render into their effect route: one route per (sample slot, effect switches)
+        updateFxMasks();
+        for (auto& rt : routes)
+        {
+            rt.used = false;
+            if (rt.active) { std::fill (rt.L, rt.L + len, 0.0f); std::fill (rt.R, rt.R + len, 0.0f); }
+        }
+
         for (int i = 0; i < kNumPlayheads; ++i)
         {
             auto& h = heads[(size_t) i];
             if (! h.isActive()) continue;
-            h.render (l, r, len, p (ph[(size_t) i].level), p (ph[(size_t) i].pan), p (ph[(size_t) i].width), tapeMul,
+            RouteTable table;
+            const int bits = h.slotsInUse();
+            for (int sl = 0; sl < kNumSamples; ++sl)
+            {
+                if ((bits & (1 << sl)) == 0) continue;
+                auto& rt = routes[(size_t) routeFor (sl, sampleMask[(size_t) sl] & headMask[(size_t) i], len)];
+                rt.used = true;
+                table.L[sl] = rt.L;
+                table.R[sl] = rt.R;
+            }
+            h.render (table, len, p (ph[(size_t) i].level), p (ph[(size_t) i].pan), p (ph[(size_t) i].width), tapeMul,
                       chunkGains[(size_t) i]);
         }
 
         if (audition.isActive())
         {
-            SlotGains unity;
-            std::fill (std::begin (unity.start), std::end (unity.start), 1.0f);
-            std::fill (std::begin (unity.end), std::end (unity.end), 1.0f);
-            audition.render (l, r, len, 1.0f, 0.0f, 0.0f, 1.0f, unity);
+            const int sl = slotOfSample (set, audition.currentSample());
+            auto& rt = routes[(size_t) routeFor (sl, sampleMask[(size_t) sl], len)];
+            rt.used = true;
+            RouteTable table;
+            table.L[sl] = rt.L;
+            table.R[sl] = rt.R;
+            audition.render (table, len, 1.0f, 0.0f, 0.0f, 1.0f, auditionGains);
         }
         else if (vis->auditionPt.load() >= 0)
         {
             vis->auditionPt.store (-1);
         }
 
-        // Effects chain (FX Algo selects the routing)
-        fx.process (l, r, len, fxSettings());
+        // 2. Each route runs its own effect chain (FX Algo order, with its switched-off blocks skipped),
+        //    then its sample's Post level, and is added to the output.
+        //    A route that gets no grains keeps running until its tails are silent for 2 s.
+        auto settings = fxSettings();
+        for (auto& rt : routes)
+        {
+            if (! rt.active) continue;
+            settings.enabledMask = rt.mask;
+            rt.chain.process (rt.L, rt.R, len, settings);
+
+            const float postDb = p (iPost[(size_t) rt.slot]);
+            const float post1 = dbToGainOrSilent (postDb);
+            const float step = (post1 - rt.postGain) / (float) len;
+            float g = rt.postGain, peakR = 0.0f;
+            for (int s = 0; s < len; ++s)
+            {
+                g += step;
+                l[s] += rt.L[s] * g;
+                r[s] += rt.R[s] * g;
+                peakR = juce::jmax (peakR, std::abs (rt.L[s]), std::abs (rt.R[s]));
+            }
+            rt.postGain = post1;
+
+            if (rt.used || peakR > 1.0e-5f) rt.silentSec = 0.0f;
+            else                            rt.silentSec += (float) dt;
+            if (rt.silentSec > 2.0f) rt.active = false;
+        }
 
         gainSmooth.setTargetValue (juce::Decibels::decibelsToGain (p (iGain)));
         float peak = 0.0f;
@@ -315,8 +446,10 @@ void BreakEngine::handleMidi (const juce::MidiMessage& m, SampleSet* set)
         ++heldNotes;
 
         // Notes from C1 (36) up play slices of the playhead's sample directly.
-        // The playhead stays on that slice while the key is held.
-        if (set != nullptr && m.getNoteNumber() >= 36)
+        //   Trigger: the playhead jumps to the slice once, then follows the grid again.
+        //   Hold:    the playhead stays on that slice (ignores the grid and the cloud) while the key is held.
+        const int nm = noteMode->getIndex();
+        if (set != nullptr && m.getNoteNumber() >= 36 && nm > 0)
         {
             int h = -1;
             for (int k = 0; k < kNumPlayheads; ++k)
@@ -331,8 +464,11 @@ void BreakEngine::handleMidi (const juce::MidiMessage& m, SampleSet* set)
                 rrHead = (h + 1) % kNumPlayheads;
                 const int slice = (m.getNoteNumber() - 36) % (int) sd->onsets.size();
                 triggerPlayhead (h, *set, sd, (double) sd->onsets[(size_t) slice], true, false);
-                locked[(size_t) h] = true;
-                noteToHead[m.getNoteNumber()] = h;
+                if (nm == 2)
+                {
+                    locked[(size_t) h] = true;
+                    noteToHead[m.getNoteNumber()] = h;
+                }
             }
         }
     }
@@ -591,7 +727,8 @@ void BreakEngine::onTick (SampleSet& set, double tickBeat)
         if (locked[(size_t) i]) continue;
         const auto& ix = ph[(size_t) i];
         if (p (ix.level) < 0.001f) continue;
-        if (rng.nextFloat() > p (ix.density)) continue; // keep playing what it plays
+        // Density: chance to retrigger on this tick. A playhead that plays nothing always starts.
+        if (heads[(size_t) i].isActive() && rng.nextFloat() > p (ix.density)) continue;
 
         const SampleData* seq = sequenceSample (set, i);
         if (seq == nullptr) continue;
@@ -601,7 +738,7 @@ void BreakEngine::onTick (SampleSet& set, double tickBeat)
         if (inLoop < 0) inLoop += loopBeats;
         const double seqPos = inLoop / loopBeats * seq->length();
 
-        const float jumpProb = juce::jlimit (0.0f, 1.0f, p (ix.jump) * amen * 2.0f);
+        const float jumpProb = juce::jlimit (0.0f, 1.0f, p (ix.jump) * amen);
         const bool jump = candCount[(size_t) i] > 0 && rng.nextFloat() < jumpProb;
 
         if (jump)
@@ -788,7 +925,12 @@ void BreakEngine::publish (SampleSet* set)
     vis->attractY.store (p (iAttractY), std::memory_order_relaxed);
     vis->attract.store (p (iAttract), std::memory_order_relaxed);
     vis->beat.store (beatPos, std::memory_order_relaxed);
-    vis->fxAlgo.store (fx.currentAlgo(), std::memory_order_relaxed);
+    int activeRoutes = 0, algo = 0;
+    for (auto& rt : routes)
+        if (rt.active) { ++activeRoutes; algo = rt.chain.currentAlgo(); }
+    vis->fxAlgo.store (activeRoutes > 0 ? algo : (int) std::lround (p (iFxAlgo)), std::memory_order_relaxed);
+    vis->activeRoutes.store (activeRoutes, std::memory_order_relaxed);
+    vis->routeOverflow.store (routeOverflow ? 1 : 0, std::memory_order_relaxed);
     for (int s = 0; s < kNumSamples; ++s)
         vis->slotAudible[(size_t) s].store (slotAudible[(size_t) s] ? 1 : 0, std::memory_order_relaxed);
 }

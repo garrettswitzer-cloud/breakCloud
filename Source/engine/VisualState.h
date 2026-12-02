@@ -47,6 +47,8 @@ struct VisualState
     std::array<std::atomic<int>, kNumSamples> slotAudible;     // 1 = heard (solo / mute), 0 = silent
     std::array<std::atomic<int>, kNumPlayheads> headAudible;
     std::atomic<int> fxAlgo { 0 };                             // routing in use now
+    std::atomic<int> activeRoutes { 0 };                       // effect routes running (sample + switch combinations)
+    std::atomic<int> routeOverflow { 0 };                      // 1 = more combinations than routes (some share)
     std::atomic<int> auditionPt { -1 };                        // point being auditioned
 };
 } // namespace bc

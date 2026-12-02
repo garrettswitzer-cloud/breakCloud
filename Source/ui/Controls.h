@@ -175,6 +175,70 @@ private:
 };
 
 //==============================================================================
+/** Thin horizontal fader with a caption on the left and the value on the right.
+    It shows modulation like the knobs do, and a right-click lets you type a value. */
+class LevelSlider : public juce::Component
+{
+public:
+    LevelSlider (BreakCloudProcessor& p, ModRegistry& reg, const juce::String& id, const juce::String& caption)
+        : registry (reg)
+    {
+        slider.setSliderStyle (juce::Slider::LinearHorizontal);
+        slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        slider.paramId = id;
+        slider.dest = destinationIds().indexOf (id);
+        addAndMakeVisible (slider);
+
+        label.setText (caption, juce::dontSendNotification);
+        label.setColour (juce::Label::textColourId, col::dim);
+        label.setFont (mono (9.5f));
+        label.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (label);
+
+        value.setColour (juce::Label::textColourId, col::text);
+        value.setFont (mono (9.5f));
+        value.setJustificationType (juce::Justification::centredRight);
+        value.setInterceptsMouseClicks (false, false);
+        addAndMakeVisible (value);
+
+        attachment = std::make_unique<APVTS::SliderAttachment> (p.apvts, id, slider);
+        if (auto* prm = p.apvts.getParameter (id))
+        {
+            slider.param = prm;
+            slider.setDoubleClickReturnValue (true, prm->convertFrom0to1 (prm->getDefaultValue()));
+        }
+        slider.onValueChange = [this] { updateText(); };
+        updateText();
+
+        tagParam (*this, id);
+        tagParam (slider, id);
+        registry.add (&slider);
+    }
+
+    ~LevelSlider() override { registry.remove (&slider); }
+
+    void resized() override
+    {
+        auto b = getLocalBounds();
+        label.setBounds (b.removeFromLeft (34));
+        value.setBounds (b.removeFromRight (52));
+        slider.setBounds (b);
+    }
+
+private:
+    void updateText()
+    {
+        const double v = slider.getValue();
+        value.setText (v <= -35.9 ? juce::String ("off") : juce::String (v, 1) + " dB", juce::dontSendNotification);
+    }
+
+    ModRegistry& registry;
+    ModSlider slider;
+    juce::Label label, value;
+    std::unique_ptr<APVTS::SliderAttachment> attachment;
+};
+
+//==============================================================================
 /** Small labelled combo box (choice parameters) or toggle (bool parameters). */
 class ParamChoice : public juce::Component
 {

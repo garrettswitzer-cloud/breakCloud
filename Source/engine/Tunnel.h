@@ -22,6 +22,14 @@ public:
         delay = (float) (sr / 220.0);
     }
 
+    /** Clears the comb without allocating. */
+    void reset()
+    {
+        for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f);
+        lp[0] = lp[1] = 0.0f;
+        wasOn = false;
+    }
+
     void process (float* L, float* R, int n, float amount, float freq, float fb, float damp = 0.4f, float spread = 0.2f)
     {
         if (amount < 1.0e-4f) { wasOn = false; return; }

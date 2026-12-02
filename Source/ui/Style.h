@@ -207,6 +207,12 @@ public:
         }
     }
 
+    // Thin faders: a small inset so the value mark lines up with the drawn track
+    int getSliderThumbRadius (juce::Slider& s) override
+    {
+        return s.getSliderStyle() == juce::Slider::LinearHorizontal ? 2 : LookAndFeel_V4::getSliderThumbRadius (s);
+    }
+
     void drawLinearSlider (juce::Graphics& g, int x, int y, int w, int h, float sliderPos, float minPos, float maxPos,
                            juce::Slider::SliderStyle style, juce::Slider& s) override
     {

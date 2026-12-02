@@ -1,6 +1,6 @@
 # breakCloud
 
-A break-slicing instrument with a point cloud and physics. Each grain of a sample is a point in 3D (time × brightness × loudness). Physics moves the points. Orbiting probes catch them, and the caught points tell 4 playheads where to jump on the grid. Each playhead can play up to 8 grains at the same time, from up to 8 samples. When physics moves a point, its grain plays with a different pitch, pan and level. A built-in effect chain (filter, drive, crush, tunnel, delay, reverb) follows. It has 8 routings, and the routing can be modulated. 230 controls are host parameters, and a 16-slot mod matrix connects LFOs, MIDI and physics sources to 132 of them.
+A break-slicing instrument with a point cloud and physics. Each grain of a sample is a point in 3D (time × brightness × loudness). Physics moves the points. Orbiting probes catch them, and the caught points tell 4 playheads where to jump on the grid. Each playhead can play up to 8 grains at the same time, from up to 8 samples. When physics moves a point, its grain plays with a different pitch, pan and level. A built-in effect chain (filter, drive, crush, tunnel, delay, reverb) follows. It has 8 routings, and the routing can be modulated. Each sample has its own Pre and Post level, and each sample or playhead can skip any effect. 307 controls are host parameters, and a 16-slot mod matrix connects LFOs, MIDI and physics sources to 148 of them.
 
 Personal research project. Inspired by the Infinite Digits AMENBREAK VST.
 
@@ -61,13 +61,51 @@ A VST3 plugin on Windows is a folder (`breakCloud.vst3\Contents\x86_64-win\break
 
 ## Quick start
 
+**The default sound is the plain sample.** With the default settings, playhead 1 plays sample 1 in order, looped and in time with Live. The cloud, physics, matrix and effects add nothing until you turn them up. Then you can add one thing at a time and hear what it does.
+
 1. Drag one or more breaks (WAV, AIFF or FLAC) onto the cloud, or click **+ ADD**.
-2. Press play in Live, or leave **RUN** on **Free**.
-3. Turn **AMEN** up for more jumps through the cloud. Turn **BREAK** up for more reverse, stutter and octave jumps.
-4. Drag a coloured cross to move a probe. Drag the white ring to move the attractor. Drag empty space to rotate the view. Double-click to reset the view.
-5. Open **Playhead 2** and turn up **Level** to add a second playhead.
-6. Turn up a playhead's **Voices** to layer more caught grains on each tick.
-7. Play MIDI notes from C1 up to play slices directly.
+2. Press play in Live. (**RUN** is **Transport**: breakCloud runs while Live plays and locks to its bars. In the standalone app it runs freely.)
+3. Turn **AMEN** up. The playhead now jumps to the grains its probe catches. At 1 it jumps on every tick when the probe holds a point.
+4. Drag a coloured cross to move a probe, and hear the jumps move to that part of the sample. Drag the white ring to move the attractor. Drag empty space to rotate the view. Double-click to reset the view.
+5. Turn up **TURB**, **GRAV** or **KICK** to move the points. The probes then catch different grains. Turn up **WARP** to also hear the movement as pitch.
+6. Turn **BREAK** up for reverse, stutter and octave jumps.
+7. Open **Playhead 2** and turn up **Level** to add a second playhead. Turn up a playhead's **Voices** to layer more caught grains on each tick.
+8. Play MIDI notes from C1 up to jump to slices (see **Note Mode**).
+
+**Old sessions and instances keep their old settings.** An instance made before 0.4.1 keeps its old values (for example Amen 0.75 and the old matrix slots). Click **INIT** twice to load the new defaults (the samples stay loaded), or insert a new instance.
+
+## Loading samples
+
+You can load samples in four ways:
+
+- Drop files on breakCloud, from Explorer or from Live (the browser or a clip). You can drop several files, or a **folder**, which loads the audio files inside it.
+- Drop a file on a row of the Samples section to replace that slot.
+- Click **+ ADD** and pick one or more files.
+- Drop text that contains file paths (one per line, also `file://` URLs).
+
+Formats: WAV, AIFF, FLAC, Ogg, MP3. The first 60 seconds of a file load. If you drop one of Live's `.asd` analysis files, the audio file next to it loads.
+
+After each drop or load, the top bar shows the result for 8 seconds: what loaded into which slot, or **why a file could not load**. Every result is also written to a log file. On Windows it is `%APPDATA%\breakCloud\breakCloud.log` (hover the status text to see the exact path).
+
+### Samples you just recorded in Live
+
+Live keeps a WAV file that it has just recorded open, and the header of that file may not be final yet. Other plugins (and Live's own Wavetable) cannot read these files until you close and reopen the set. breakCloud reads such a file in three steps:
+
+1. It tries the normal reader.
+2. It reads the raw bytes with full file sharing and tries again.
+3. For a WAV file, it reads the audio data itself and repairs the size from the real file size.
+
+The status then says "repaired WAV header". If Windows still does not let any program open the file, the status says so. Then use one of these workarounds:
+
+- **Consolidate** the clip in Live (select it, then Ctrl+J), and drop the new clip. Live writes a new, closed file.
+- In Live, open **Settings > Record, Warp & Launch** and set **File Type** to **AIFF**. New recordings can then be dropped at once.
+- Save the set, close it and open it again.
+
+### Saved sessions
+
+breakCloud saves the path and the Beats value of each sample in the Live set, together with all parameter values. Sessions saved with older versions (0.1 to 0.4) load: their samples load, their saved values stay, and parameters they did not have get the defaults.
+
+If a sample file is not there any more, its slot shows **missing** (in red) with the old path. The session keeps the path when you save again. To relink, drop the file on that row of the Samples section.
 
 ## What is a point?
 
@@ -87,7 +125,7 @@ Each point is one short grain of a sample. A point plays **its own grain**, wher
 
 On each grid tick, each playhead plays one of two things:
 
-1. **A caught point.** If its probe holds a point, the playhead jumps to that point's grain. The chance is **Jump × Amen × 2**. With the defaults (Jump 0.75, Amen 0.75) this is 100 %: when the probe holds a point, the cloud decides.
+1. **A caught point.** If its probe holds a point, the playhead jumps to that point's grain. The chance is **Amen × Jump**. Amen is the master (default 0 = never). Jump sets how much each playhead follows (default 1). At Amen 1 and Jump 1, the cloud decides on every tick when the probe holds a point.
 2. **The next part of the break.** If the probe holds no point (or the jump roll fails), the playhead plays the break in order.
 
 Physics changes the sound in three ways:
@@ -99,6 +137,8 @@ Physics changes the sound in three ways:
 **Probe depth.** Each probe also has **Probe Z** (depth) and **Z Weight**. Depth is loudness: front = loud grains, back = quiet grains. With Z Weight 0 the probe ignores depth and catches by time and brightness only. With 1 it catches by full 3D distance. Shift-drag a probe's cross to move it in depth.
 
 **What you see.** A ring marks the point that each voice is playing now. Voice 1 also leaves a fading trail. In sequence mode the trail walks along the time axis. When the cloud drives, the ring jumps into the probe. The faint line from a probe goes to the nearest point it holds.
+
+**A probe that does not move loops one grain.** With Amen at 1 and a still probe (Orbit 0, no physics), the probe holds the same point, so the playhead jumps to the same grain on every tick. That sounds like a stuck slice. Give the probe an Orbit, or move the points with physics, or lower Amen or Jump.
 
 **Snap** is off by default, so each point plays its own grain. With Snap on, a jump plays from the start of that grain's slice. That is tighter in time, but many points then share one sound.
 
@@ -138,6 +178,26 @@ FX Algo is a float parameter, so the matrix, an Ableton LFO or automation can ch
 
 Solo and mute are host parameters, so you can automate them. They fade over about 3 ms, so they do not click.
 
+## Sample levels and effect switches
+
+Each sample row in the Samples section has a second line:
+
+```
+PRE  ───────|──  0.0 dB   POST ───────|──  0.0 dB   [F][D][T][Y][R]
+```
+
+| Control | What it does |
+|---|---|
+| **PRE** | Level of the sample **before** the effects, −36 to +12 dB. It also changes how hard the sample drives Drive, Tunnel and the filter drive. At −36 dB the sample is off and the probes do not catch it. |
+| **POST** | Level of the sample **after** its effects, tails included, −36 to +12 dB. Use it to balance samples without changing how the effects sound. At −36 dB the sample and its tails are silent. |
+| **F D T Y R** | Effect switches. Lit = the sample goes through that block. Dark = it skips the block. The other blocks and the FX Algo order do not change. |
+
+Each playhead header also has **F D T Y R** switches. A grain skips a block when its sample **or** its playhead skips it. Example: S1 has R dark and PH2 has D dark. Grains of S1 played by PH2 skip Reverb and Drive. Grains of S2 played by PH2 skip only Drive.
+
+PRE and POST are float parameters: you can modulate them in the matrix, automate them, and right-click them to type a value. Double-click sets 0 dB. The switches are host parameters, so Ableton can automate them.
+
+**How it works.** Each pair (sample, set of active effects) gets its own copy of the effect chain, so a reverb tail of S1 never mixes with the drive of S2. There are up to 10 copies. They are made when the plugin starts, not while it plays. Effects that are switched off cost no CPU. A copy that gets no input is kept until its tails are silent for 2 seconds. If more than 10 combinations play at the same time, the extra grains share a route of the same sample (they can then go through effects they skip).
+
 ## LFOs and cloud sample and hold
 
 Each LFO has **Rate**, **Shape**, **Sync**, **S&H Source** and **S&H Probe**. The **S&H** and **Smooth** shapes hold one value per cycle. **Smooth** glides between the values. **S&H Source** sets where the value comes from:
@@ -156,6 +216,15 @@ Each LFO has **Rate**, **Shape**, **Sync**, **S&H Source** and **S&H Probe**. Th
 
 By default, **LFO 4** is an S&H on 1/8 notes that reads the brightness of the point PH1 holds. Matrix slot 5 sends it to Filter Cutoff. Set the filter type to Low-pass to hear it.
 
+## MIDI notes and run modes
+
+| Setting | Options |
+|---|---|
+| **Run Mode** | **Transport** (default): runs while the host plays, locked to its bars. Without a host transport (standalone) it runs freely. **Free**: always runs. **Gate**: runs while you hold a note; the first note starts at beat 0. |
+| **Note Mode** | **Trigger** (default): a note from C1 up makes the next playhead jump to slice `(note − 36)` once, then the playhead follows the grid again. **Hold**: the playhead stays on that slice and ignores the grid and the cloud while you hold the key. **Off**: notes only feed the Velocity and Note matrix sources. |
+
+In **Hold** mode, a long note in a MIDI clip keeps the playhead on one slice, and the cloud and playhead controls have no effect while the note is held. Use Trigger if you want a clip note to start the break and let the cloud work.
+
 ## Typing exact values
 
 **Right-click** any knob or slider (on macOS: Ctrl-click) to type a value. Press Enter to set it, or Escape to cancel. Units are optional: "1000", "1000 Hz" and "-6" work. For FX Algo, type 1–8.
@@ -166,9 +235,9 @@ If typing does not reach the plugin in Ableton, click once in the plugin window 
 
 | Area | What it does |
 |---|---|
-| Top bar | **+ ADD** loads samples. **QUANT**, **RUN** and **SNAP** set the grid. **INIT** resets all parameters (click twice within 3 s; samples stay loaded). |
+| Top bar | **+ ADD** loads samples. **CLOUD ON / OFF** shows or hides the cloud. The status text shows the samples, or the result of the last load. **QUANT**, **RUN** and **SNAP** set the grid. **INIT** resets all parameters (click twice within 3 s; samples stay loaded). |
 | Cloud | The point cloud, probes (coloured circles) and attractor (white ring). Points are tinted by sample when there is more than one. Small rings mark the points that are sounding now. Hover a point for its details. Click a point to hear it. |
-| Waveform lanes | One lane per sample, with slice ticks and one line per playing grain. |
+| Sample view | See "Sample view" below. Drag the bar between the cloud and the sample view to give either one more space. |
 | Controls panel | Collapsible sections: Samples, Global, Physics, Cloud > sound, FX chain, Filter, Drive / crush, Stutter / tape / tunnel, Delay, Reverb, Playhead 1–4, LFO 1–4, Macros, Mod matrix. Click a header to open or close it. **reset** sets that section to its defaults. **open all** / **close all** are at the top. The panel remembers which sections are open. |
 | Info bar | Shows the control under the mouse: name, value, live modulated value, range, what it does, and which matrix slots move it. |
 | Performance strip | The main controls and the 8 macros, always visible. |
@@ -176,6 +245,28 @@ If typing does not reach the plugin in Ableton, click once in the plugin window 
 **Modulation display.** A control that the matrix moves has an amber band and an amber dot. The band shows the range the matrix can reach from the current setting. The dot shows the live value. Matrix rows have a meter that shows each source's live value.
 
 **Ableton's Info View.** Live's Info View only shows help text for Live's own devices and Max for Live devices. A VST3 plugin cannot send it help text, so breakCloud has its own info bar.
+
+## Cloud on or off
+
+**CLOUD ON / OFF** in the top bar shows or hides the 3D cloud. With the cloud hidden:
+
+- breakCloud does not draw the cloud, so it uses less CPU,
+- the sample view gets the whole left side,
+- the cloud, the physics and the probes still run, so the sound does not change.
+
+The setting is saved with the set.
+
+## Sample view
+
+The sample view shows the loaded samples and what plays in them. It has three modes (buttons at its top right):
+
+| Mode | What it shows |
+|---|---|
+| **LANES** | One lane per sample, each at least 40 px high, with its name and how many voices play in it. With many samples, scroll with the mouse wheel. Click a lane to select it. Double-click a lane to open it in Focus. |
+| **FOCUS** | A list of all samples on the left: colour, name, mute state, and one dot per playing voice. On the right, one big waveform of the selected sample, with numbered slices, a beat ruler, and a line for each playing grain in the colour of its playhead. **Click the waveform to hear the grain at that place.** |
+| **AUTO** (default) | Lanes for up to 3 samples, Focus for 4 or more. |
+
+The mode and the selected sample are saved with the set.
 
 ## Multisampling
 
@@ -195,7 +286,33 @@ build-x64\breakCloudTest_artefacts\Release\breakCloudTest.exe            & rem s
 build-x64\breakCloudTest_artefacts\Release\breakCloudTest.exe mybreak.wav & rem your own break
 ```
 
-It checks that the audio is valid, the probes catch points, two samples load, a playhead plays several voices and both samples, the live LFO value reaches the UI, every voice reports the point it plays, the cloud S&H LFO changes value, the full effects chain stays below clipping, a muted sample stops being played, all 8 FX algorithms run without errors, and a click on a point auditions it. It writes `breakCloud_test.wav` (8 bars of output) and `breakCloud_ui.png` (a picture of the UI). Set the environment variable `BC_OPEN` (for example `physics,ph2,matrix`) to choose which sections are open in the picture.
+It also runs a **loading and session test** (`breakCloudTest.exe --load`). It checks that:
+
+- normal, 32-bit float and upper-case-extension WAV files load,
+- WAV files with an unfinished header (data size 0 or 0xFFFFFFFF, as Live leaves them) load,
+- `.asd` files, folders and text drops load,
+- missing files, non-audio files and a full pool give a clear message,
+- a v0.1 session loads its sample and keeps its saved values,
+- a session round trip restores all 307 parameters, the samples and the per-slot beats,
+- a missing file stays in the session as "missing", and relinking it works.
+
+It also runs a **routing test** (`breakCloudTest.exe --route`). It checks that:
+
+- PRE and POST at −12 dB give a level × 0.25 with no effects,
+- with hard drive, PRE changes the drive and POST is a clean level change,
+- POST at −36 dB silences the sample and its reverb tail,
+- a sample or playhead that skips Drive, Reverb or all five blocks sounds identical to the same render with those effects off,
+- with two samples, the output equals the sum of each sample alone, and S2 can skip Reverb while S1 keeps it,
+- 4 routes with all effects render faster than real time.
+
+It also runs a **control sensitivity test**: each scenario makes a fresh instance, sets some controls, renders 8 bars, and checks that what plays changes as expected. Run only this part with `breakCloudTest.exe --sens`. It checks that:
+
+- the defaults play the sample straight through,
+- a held note does not freeze the playhead,
+- Amen, Jump, Probe X, Gravity, Turbulence, Pitch, Density, Warp Pitch and Level each change the result,
+- physics alone does not change the plain playback.
+
+The main test checks that the audio is valid, the probes catch points, two samples load, a playhead plays several voices and both samples, the live LFO value reaches the UI, every voice reports the point it plays, the cloud S&H LFO changes value, the full effects chain stays below clipping, a muted sample stops being played, all 8 FX algorithms run without errors, and a click on a point auditions it. It writes `breakCloud_test.wav` (8 bars of output) and `breakCloud_ui.png` (a picture of the UI). Set the environment variable `BC_OPEN` (for example `physics,ph2,matrix`) to choose which sections are open in the picture. `BC_CLOUD=0` hides the cloud in the picture, and `BC_EXTRA=6` adds 6 more samples.
 
 ## Layout
 
@@ -211,6 +328,7 @@ Source/
     BreakEngine.*        clock, physics, probes, ticks, voices, rendering
     SampleData.h         sample data, the sample pool (SampleSet), cloud points
     SampleAnalysis.cpp   onset detection, point-cloud features, beat guess
+    AudioFileReading.h   robust file reading (repairs unfinished WAV headers)
     Playhead.h           multi-voice, multi-tap clickless sample playback
     Effects.h            filter, drive/crush, synced delay, reverb, FxChain (8 routings)
     Lfo.h  Tunnel.h  VisualState.h
@@ -219,13 +337,55 @@ Source/
     Controls.h           ModKnob, ParamChoice, ToggleChip (M/S), ModRegistry
     Sections.h           accordion, sections, samples panel, FX chain panel, mod matrix panel
     InfoBar.h            hover help
-    CloudView.h          3D cloud, point inspector, audition, waveform lanes
+    CloudView.h          3D cloud, point inspector, audition
+    SampleView.h         sample view (lanes / focus), split bar
     Panels.h             (removed in 0.2, can be deleted)
-tests/EngineTest.cpp
+tests/EngineTest.cpp         main test (audio, voices, FX, mute, audition, UI picture)
+tests/SensitivityTest.cpp    control sensitivity test (--sens)
+tests/LoadingTest.cpp        loading and session test (--load)
 docs/ARCHITECTURE.md
 ```
 
 ## Changelog
+
+### 0.6.0 (2026-12-02)
+
+- **Sample levels.** Each sample has **PRE** (before the effects) and **POST** (after the effects, tails included) faders, −36 to +12 dB. They are matrix destinations, and you can type a value.
+- **Effect switches.** Each sample and each playhead has **F D T Y R** switches. A sample or playhead can skip any of the five effect blocks. The FX Algo order of the other blocks stays.
+- **Per-sample effect routes.** Each combination of sample and active effects has its own effect chain (up to 10, made before playback). Reverb and delay tails of one sample do not go through the effects of another.
+- **Fix: muted sample blip at load.** A sample that was muted in a saved session played for about 3 ms when the session loaded. Solo, mute and levels now start at their saved values.
+- **Fix: Gain, Drive Out and Attract response.** The knob range of these controls had an unwanted skew around −1. They are now linear: 0 dB is where you expect it.
+- 307 host parameters (76 new), 148 matrix destinations (16 new). Sessions from 0.1 to 0.5 load; new controls get neutral defaults (0 dB, all effects on).
+- Routing test added (`--route`).
+
+### 0.5.0 (2026-12-02)
+
+- **Loading samples recorded in Live.** A robust loader reads files that Live has just recorded. It tries the normal reader, then the raw bytes with full sharing, then repairs an unfinished WAV header.
+- **Load messages.** The top bar shows what loaded, or why a file did not load, for 8 seconds. Every result is also written to `%APPDATA%\breakCloud\breakCloud.log`.
+- **More ways to load.** breakCloud accepts any dropped file or folder, and text with file paths or `file://` URLs. It also reads MP3 and Ogg, and loads the audio file for a Live `.asd` file.
+- **Cloud on / off.** CLOUD OFF hides the 3D cloud: it is not drawn (less CPU), and the sample view gets the space.
+- **New sample view.**
+  - Lanes have a minimum height and scroll.
+  - A new Focus mode shows a sample list and one big waveform, with slices, a beat ruler, the playing grains, and click-to-hear.
+  - Auto picks Focus for 4 or more samples.
+  - A drag bar sets how much space the cloud and the sample view get.
+- **Sessions.**
+  - A sample file that is not found stays in its slot as "missing", with its path, and is saved again.
+  - Drop the file on the row to relink it.
+  - A test checks sessions from v0.1 and from this version.
+
+### 0.4.1 (2026-12-02)
+
+- **Neutral defaults.** The default sound is the plain sample: playhead 1 plays sample 1 in order, in time.
+  - Amen, Break, Stutter, Reverse, Turbulence, Kick and Warp are 0.
+  - Density and Jump are 1.
+  - The mod matrix starts empty.
+  - Run Mode is Transport.
+- **Fixed: playback stuck on one slice.** The old defaults (Amen 0.75 × Jump 0.75 × 2) made every tick jump to the point the probe held. Now the jump chance is **Amen × Jump**, and Amen starts at 0.
+- **Fixed: controls had no effect while a MIDI note was held.** A note locked the playhead to a slice until note-off. New **Note Mode**: Trigger (default, jumps once), Hold (the old behaviour) or Off.
+- **Fixed:** a playhead with Density 0 never started. Now a silent playhead always starts on the next tick.
+- **Fixed:** Transport mode now runs freely when there is no host transport (standalone).
+- **New test:** a control sensitivity test (`breakCloudTest --sens`) checks that the defaults play straight and that each main control changes the result.
 
 ### 0.4.0 (2026-12-02)
 

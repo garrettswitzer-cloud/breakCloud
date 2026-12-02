@@ -23,7 +23,8 @@ constexpr int kNumSamples   = 8;    // sample pool slots
 constexpr int kMaxVoices    = 8;    // grain voices per playhead
 constexpr int kMaxPoints    = 1024; // points per analysed sample
 constexpr int kMaxCloud     = 2048; // points in the combined cloud
-constexpr int kMaxDests     = 160;
+constexpr int kMaxDests     = 192;
+constexpr int kNumFxBlocks  = 5;    // F, D, T, Y, R
 constexpr int kNumFxAlgos   = 8;
 
 //==============================================================================
@@ -87,6 +88,12 @@ inline juce::String phId (int i, const juce::String& p)   { return "ph" + juce::
 inline juce::String macroId (int i)                       { return "macro" + juce::String (i + 1); }
 inline juce::String lfoId (int i, const juce::String& p)  { return "lfo" + juce::String (i + 1) + "_" + p; }
 inline juce::String slotId (int i, const juce::String& p) { return "mod" + juce::String (i + 1) + "_" + p; }
+inline juce::String smpId (int i, const juce::String& p)  { return "smp" + juce::String (i + 1) + "_" + p; }
+
+/** Effect block letters, in block order: Filter, Drive / crush, Tunnel, Delay, Reverb. */
+inline const char* fxBlockLetter (int b) { static const char* l[] = { "F", "D", "T", "Y", "R" }; return l[b]; }
+inline const char* fxBlockName (int b)   { static const char* n[] = { "Filter", "Drive / crush", "Tunnel", "Delay", "Reverb" }; return n[b]; }
+inline juce::String fxSwitchId (const juce::String& owner, int b) { return owner + "_fx" + fxBlockLetter (b); }
 
 //==============================================================================
 // Float parameters (these are also the mod matrix destinations)
@@ -108,15 +115,17 @@ inline std::vector<FloatSpec> floatSpecs()
                              const juce::String& unit, float centre, const juce::String& help, float step = 0.0f)
     {
         juce::NormalisableRange<float> r (lo, hi, step);
-        if (centre > lo && centre < hi)
+        // centre = -1 means "linear". (Before v0.6 a -1 inside the range, e.g. Gain -36..6 dB, gave a skew by mistake.)
+        if (centre != -1.0f && centre > lo && centre < hi)
             r.setSkewForCentre (centre);
         s.push_back ({ id, name, r, def, unit, group, help });
     };
 
     group = "global";
-    add ("amen",  "Amen",  0.0f, 1.0f, 0.75f, {}, -1,
-         "How often the playheads jump to the point their probe caught. 0 = play the break in order. 1 = jump on most ticks.");
-    add ("break", "Break", 0.0f, 1.0f, 0.2f, {}, -1,
+    add ("amen",  "Amen",  0.0f, 1.0f, 0.0f, {}, -1,
+         "Master amount of cloud control. 0 = every playhead plays its sample in order. Turn it up to let the probes choose: "
+         "the chance to jump to a caught point on a tick is Amen x Jump.");
+    add ("break", "Break", 0.0f, 1.0f, 0.0f, {}, -1,
          "Destruction. Adds octave jumps and makes Reverse and Stutter more likely.");
     add ("gain",  "Gain", -36.0f, 6.0f, -6.0f, "dB", -1, "Output level.");
     add ("bpm",   "Int BPM", 40.0f, 240.0f, 140.0f, "bpm", -1,
@@ -133,15 +142,15 @@ inline std::vector<FloatSpec> floatSpecs()
          "Attractor strength. Positive pulls points to the ring in the cloud. Negative pushes them away.");
     add ("attractX", "Attract X", 0.0f, 1.0f, 0.5f, {}, -1, "Attractor position, left to right (time).");
     add ("attractY", "Attract Y", 0.0f, 1.0f, 0.5f, {}, -1, "Attractor position, bottom to top (brightness).");
-    add ("turbulence", "Turbulence", 0.0f, 2.0f, 0.2f, {}, 0.5f,
+    add ("turbulence", "Turbulence", 0.0f, 2.0f, 0.0f, {}, 0.5f,
          "A moving flow field that stirs the cloud. More turbulence = more change in the pattern.");
-    add ("kick", "Kick", 0.0f, 2.0f, 0.5f, {}, -1,
+    add ("kick", "Kick", 0.0f, 2.0f, 0.0f, {}, -1,
          "How hard a probe pushes a point when it catches it. Kicked points fly away and come back on the spring.");
     add ("spread", "Spread", 0.0f, 2.0f, 1.0f, {}, -1,
          "Scales the cloud around its centre. Below 1 = squeeze points together. Above 1 = spread them out.");
 
     group = "fx";
-    add ("stutter", "Stutter", 0.0f, 1.0f, 0.15f, {}, -1,
+    add ("stutter", "Stutter", 0.0f, 1.0f, 0.0f, {}, -1,
          "Chance that a retrigger loops a short part of the slice (1/2, 1/3, 1/4 or 1/8 of a tick). Break makes it more likely.");
     add ("tapestop", "Tapestop", 0.0f, 1.0f, 0.0f, {}, -1,
          "Chance of a tape stop on beat 4 of a bar. Playback slows to zero over one beat and starts again on the next bar.");
@@ -164,14 +173,15 @@ inline std::vector<FloatSpec> floatSpecs()
              "Speed of the probe on its orbit. Negative = the other direction.");
         add (phId (i, "catch"), n + "Catch", 0.01f, 0.3f, 0.06f, {}, 0.08f,
              "Radius of the probe. Larger = it catches points more often and from further away.");
-        add (phId (i, "density"), n + "Density", 0.0f, 1.0f, 0.8f, {}, -1,
+        add (phId (i, "density"), n + "Density", 0.0f, 1.0f, 1.0f, {}, -1,
              "Chance that this playhead retriggers on a tick. If it does not, it keeps playing.");
-        add (phId (i, "jump"), n + "Jump", 0.0f, 1.0f, 0.75f, {}, -1,
-             "Chance to jump to the caught point instead of the next part of the break. Amen scales this.");
+        add (phId (i, "jump"), n + "Jump", 0.0f, 1.0f, 1.0f, {}, -1,
+             "How much this playhead follows its probe. The chance to jump to the caught point on a tick is Amen x Jump. "
+             "Set it lower to keep this playhead closer to the plain break.");
         add (phId (i, "grain"), n + "Grain", 10.0f, 1000.0f, 1000.0f, "ms", 200.0f,
              "Length of each grain. Max = no gate. Short = clicks and granular textures.");
         add (phId (i, "pitch"), n + "Pitch", -24.0f, 24.0f, 0.0f, "st", -1, "Transpose in semitones. This also changes speed.");
-        add (phId (i, "reverse"), n + "Reverse", 0.0f, 1.0f, 0.1f, {}, -1,
+        add (phId (i, "reverse"), n + "Reverse", 0.0f, 1.0f, 0.0f, {}, -1,
              "Chance to play a retriggered slice backwards. Break makes it more likely.");
         add (phId (i, "level"), n + "Level", 0.0f, 1.0f, i == 0 ? 1.0f : 0.0f, {}, -1,
              "Volume of this playhead. At 0 the playhead and its probe are off.");
@@ -206,12 +216,12 @@ inline std::vector<FloatSpec> floatSpecs()
 
     // ---- Added in v0.3 (keep at the end) ----
     group = "warp";
-    add ("warpPitch", "Warp Pitch", -1.0f, 1.0f, 0.5f, {}, -1,
-         "How much a point's vertical displacement bends its pitch. A point pushed up 0.25 plays about 6 semitones higher at 0.5. "
+    add ("warpPitch", "Warp Pitch", -1.0f, 1.0f, 0.0f, {}, -1,
+         "How much a point's vertical displacement bends its pitch. A point pushed up 0.25 plays about 6 semitones higher at 0.5 (only for grains the cloud picks). "
          "This makes physics audible: kicked and pulled points sound different.");
-    add ("warpPan", "Warp Pan", -1.0f, 1.0f, 0.5f, {}, -1,
+    add ("warpPan", "Warp Pan", -1.0f, 1.0f, 0.0f, {}, -1,
          "How much a point's sideways displacement moves it in stereo.");
-    add ("warpLevel", "Warp Level", 0.0f, 1.0f, 0.3f, {}, -1,
+    add ("warpLevel", "Warp Level", 0.0f, 1.0f, 0.0f, {}, -1,
          "How much a point's depth displacement changes its volume. Points pushed to the front play louder.");
 
     group = "filter";
@@ -278,6 +288,17 @@ inline std::vector<FloatSpec> floatSpecs()
              "How much depth counts when the probe catches. 0 = ignore depth (catch all loudness levels). 1 = full 3D distance.");
     }
 
+    // ---- Added in v0.6 (keep at the end) ----
+    group = "samples_lvl";
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        const juce::String n = "S" + juce::String (i + 1) + " ";
+        add (smpId (i, "pre"), n + "Pre", -36.0f, 12.0f, 0.0f, "dB", -1,
+             "Level of this sample before the effects. It changes how hard the sample drives the Drive, Tunnel and Filter.");
+        add (smpId (i, "post"), n + "Post", -36.0f, 12.0f, 0.0f, "dB", -1,
+             "Level of this sample after its effects, including its delay and reverb tails. -36 dB is silent.");
+    }
+
     return s;
 }
 
@@ -307,6 +328,7 @@ inline double lfoSyncBeats (int i)        { static const double b[] = { 0, 16, 4
 inline juce::StringArray quantizeNames()  { return { "1/4", "1/8", "1/16", "1/32" }; }
 inline double quantizeBeats (int i)       { static const double b[] = { 1, 0.5, 0.25, 0.125 }; return b[juce::jlimit (0, 3, i)]; }
 inline juce::StringArray runModeNames()   { return { "Free", "Transport", "Gate" }; }
+inline juce::StringArray noteModeNames()  { return { "Off", "Trigger", "Hold" }; }
 inline juce::StringArray fxAlgoNames()
 {
     return { "1 F>D>T>Y>R", "2 D>F>T>Y>R", "3 Y>R>F>D>T", "4 F>D>Y>R>T",
@@ -347,13 +369,28 @@ inline const std::map<juce::String, ParamMeta>& paramMetaMap()
             r[f.id] = { f.group, f.help };
 
         r["quantize"] = { "global", "Grid for retriggers. Each tick, each playhead may jump, loop or keep playing." };
-        r["runMode"]  = { "global", "Free = always runs. Transport = runs while the host plays. Gate = runs while you hold a note." };
+        r["runMode"]  = { "global", "Transport = runs while the host plays, locked to its bars (if there is no host transport, as in the standalone app, it runs freely). "
+                                    "Free = always runs. Gate = runs while you hold a note." };
+        r["noteMode"] = { "global", "What a MIDI note from C1 up does. Trigger = the next playhead jumps to that slice once, then goes on. "
+                                    "Hold = the playhead stays on that slice and ignores the cloud while you hold the key. Off = notes only feed the Velocity and Note sources." };
         r["filterType"] = { "filter", "Filter type. Off = no filter." };
         r["driveType"]  = { "drive", "Drive curve. Soft = smooth tanh. Hard = clipping. Fold = wave folding (metallic). Tube = asymmetric, warm." };
         for (int i = 0; i < kNumPlayheads; ++i)
         {
             r[phId (i, "mute")] = { "ph" + juce::String (i + 1) + "_ms", "Mute this playhead. Its probe still moves and kicks points." };
             r[phId (i, "solo")] = { "ph" + juce::String (i + 1) + "_ms", "Solo this playhead. When any playhead is soloed, only soloed playheads sound." };
+        }
+        for (int b = 0; b < kNumFxBlocks; ++b)
+        {
+            const juce::String what = juce::String (fxBlockName (b));
+            for (int i = 0; i < kNumSamples; ++i)
+                r[fxSwitchId ("smp" + juce::String (i + 1), b)] = { "samples_fx",
+                    "On = this sample goes through " + what + ". Off = it skips " + what + " (the other effects still apply). "
+                    "A grain skips an effect when its sample or its playhead switches it off." };
+            for (int i = 0; i < kNumPlayheads; ++i)
+                r[fxSwitchId ("ph" + juce::String (i + 1), b)] = { "ph" + juce::String (i + 1) + "_fx",
+                    "On = grains of this playhead go through " + what + ". Off = they skip " + what + ". "
+                    "A grain skips an effect when its sample or its playhead switches it off." };
         }
         for (int i = 0; i < kNumSamples; ++i)
         {
@@ -415,7 +452,8 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     }
 
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "quantize", 1 }, "Quantize", quantizeNames(), 2));
-    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "runMode", 1 }, "Run Mode", runModeNames(), 0));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "runMode", 1 }, "Run Mode", runModeNames(), 1));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "noteMode", 1 }, "Note Mode", noteModeNames(), 1));
     layout.add (std::make_unique<AudioParameterBool>   (ParameterID { "snap", 1 }, "Snap Onsets", false));
 
     for (int i = 0; i < kNumLfos; ++i)
@@ -460,12 +498,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     };
 
     struct Def { int src; const char* dst; float amt; };
-    const Def defs[] = { { SrcLfo1,        "ph1_y",    0.25f },
-                         { SrcModWheel,    "break",    0.6f  },
-                         { SrcCloudEnergy, "tunnel",   0.3f  },
-                         { SrcLfo2,        "attractX", 0.3f  },
-                         { SrcLfo4,        "filterCutoff", 0.25f } };
-    constexpr int numDefs = (int) (sizeof (defs) / sizeof (defs[0]));
+    // The matrix starts empty: the default sound is the plain sample.
+    const Def defs[] = { { SrcNone, "", 0.0f } };
+    constexpr int numDefs = 0;
 
     for (int i = 0; i < kNumSlots; ++i)
     {
@@ -479,6 +514,16 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
                                                            NormalisableRange<float> (-1.0f, 1.0f), hasDef ? defs[i].amt : 0.0f));
     }
 
+    // v0.6: per-sample and per-playhead effect switches (added last, so older parameters keep their positions)
+    for (int b = 0; b < kNumFxBlocks; ++b)
+    {
+        for (int i = 0; i < kNumSamples; ++i)
+            layout.add (std::make_unique<AudioParameterBool> (ParameterID { fxSwitchId ("smp" + String (i + 1), b), 1 },
+                                                              "S" + String (i + 1) + " FX " + fxBlockName (b), true));
+        for (int i = 0; i < kNumPlayheads; ++i)
+            layout.add (std::make_unique<AudioParameterBool> (ParameterID { fxSwitchId ("ph" + String (i + 1), b), 1 },
+                                                              "PH" + String (i + 1) + " FX " + fxBlockName (b), true));
+    }
     return layout;
 }
 } // namespace bc

@@ -286,6 +286,9 @@ public:
 
     void mouseDoubleClick (const juce::MouseEvent&) override { yaw = 0.35f; pitch = 0.25f; }
 
+    // No drawing work while the view is hidden (CLOUD off)
+    void visibilityChanged() override { if (isShowing()) startTimerHz (60); else stopTimer(); }
+
 private:
     void timerCallback() override
     {
@@ -379,80 +382,4 @@ private:
     int hoverPt = -1;
 };
 
-//==============================================================================
-/** One waveform lane per loaded sample, with a line for every active grain voice. */
-class WaveStrip : public juce::Component, private juce::Timer
-{
-public:
-    explicit WaveStrip (BreakCloudProcessor& p) : proc (p)
-    {
-        tagHelp (*this, "Samples",
-                 "One lane per sample. Ticks at the bottom are the detected slices. "
-                 "Coloured lines are the playing grains, in the colour of their playhead.");
-        startTimerHz (30);
-    }
-
-    static juce::String defaultHelp()
-    {
-        return "Each dot is one grain (a place in a sample): left-right = time, bottom-top = brightness, depth = loudness. "
-               "Hover a dot to see it, click it to hear it. Rings mark what plays now. Drag a cross to move a probe "
-               "(shift-drag = depth), drag the white ring to move the attractor, drag empty space to rotate.";
-    }
-
-    void paint (juce::Graphics& g) override
-    {
-        g.fillAll (col::bg);
-        g.setColour (col::line);
-        g.fillRect (0, 0, getWidth(), 1);
-
-        std::vector<int> used;
-        for (int s = 0; s < kNumSamples; ++s)
-            if (proc.slotInfo[(size_t) s].used()) used.push_back (s);
-        if (used.empty()) return;
-
-        const float w = (float) getWidth();
-        const float laneH = (float) (getHeight() - 2) / (float) used.size();
-
-        for (size_t lane = 0; lane < used.size(); ++lane)
-        {
-            const int s = used[lane];
-            const auto& info = proc.slotInfo[(size_t) s];
-            const float top = 2.0f + laneH * (float) lane;
-            const float mid = top + laneH * 0.5f;
-
-            const bool heard = proc.vis.slotAudible[(size_t) s].load() != 0;
-            g.setColour (col::sample (s).withAlpha (heard ? 0.35f : 0.1f));
-            for (size_t i = 0; i < info.peaks.size(); ++i)
-            {
-                const float x = w * (float) i / (float) info.peaks.size();
-                const float a = info.peaks[i] * laneH * 0.42f;
-                g.fillRect (x, mid - a, 1.0f, a * 2.0f);
-            }
-            g.setColour (col::text.withAlpha (0.4f));
-            for (auto o : info.onsetsNorm)
-                g.fillRect (o * w, top + laneH - 4.0f, 1.0f, 4.0f);
-
-            if (used.size() > 1)
-            {
-                g.setColour (col::dim);
-                g.setFont (mono (9.0f));
-                g.drawText ("S" + juce::String (s + 1), 4, (int) top, 24, 12, juce::Justification::left);
-            }
-
-            for (int i = 0; i < kNumPlayheads; ++i)
-                for (int v = 0; v < kMaxVoices; ++v)
-                {
-                    const auto k = (size_t) (i * kMaxVoices + v);
-                    const float pos = proc.vis.heads[k].load();
-                    if (pos < 0.0f || proc.vis.headSlot[k].load() != s) continue;
-                    g.setColour (col::head (i).withAlpha (v == 0 ? 1.0f : 0.55f));
-                    g.fillRect (pos * w, top + 1.0f, v == 0 ? 1.5f : 1.0f, laneH - 2.0f);
-                }
-        }
-    }
-
-private:
-    void timerCallback() override { repaint(); }
-    BreakCloudProcessor& proc;
-};
 } // namespace bc::ui

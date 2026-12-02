@@ -24,7 +24,14 @@ struct GrainStart
     int slot = 0;           // sample pool slot (for solo / mute gain)
 };
 
-/** Gain ramps for one chunk, per sample slot: from start[slot] to end[slot]. Used for solo / mute. */
+/** Where each sample slot's grains go for one chunk: the buffers of an effect route. */
+struct RouteTable
+{
+    float* L[kNumSamples] {};
+    float* R[kNumSamples] {};
+};
+
+/** Gain ramps for one chunk, per sample slot: from start[slot] to end[slot]. Used for solo / mute and Pre. */
 struct SlotGains
 {
     float start[kNumSamples];
@@ -76,7 +83,15 @@ public:
     const SampleData* currentSample() const { return taps[(size_t) cur].active ? taps[(size_t) cur].g.sample : nullptr; }
     double position() const { return taps[(size_t) cur].active ? taps[(size_t) cur].pos : -1.0; }
 
-    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul, const SlotGains& sg)
+    /** Bit s set = a tap of this voice plays sample slot s. */
+    int slotsInUse() const
+    {
+        int bits = 0;
+        for (auto& t : taps) if (t.active) bits |= 1 << juce::jlimit (0, kNumSamples - 1, t.g.slot);
+        return bits;
+    }
+
+    void render (const RouteTable& rt, int n, float level, float pan, float width, float rateMul, const SlotGains& sg)
     {
         for (int i = 0; i < (int) taps.size(); ++i)
         {
@@ -84,6 +99,9 @@ public:
             if (! t.active) continue;
 
             const int sl = juce::jlimit (0, kNumSamples - 1, t.g.slot);
+            float* L = rt.L[sl];
+            float* R = rt.R[sl];
+            if (L == nullptr || R == nullptr) continue;
             float mg = sg.start[sl];
             const float mgStep = (sg.end[sl] - sg.start[sl]) / (float) juce::jmax (1, n);
 
@@ -179,11 +197,18 @@ public:
     bool isActive() const { for (auto& v : voices) if (v.isActive()) return true; return false; }
     const Voice& voice (int v) const { return voices[(size_t) v]; }
 
-    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul, const SlotGains& sg)
+    int slotsInUse() const
+    {
+        int bits = 0;
+        for (auto& v : voices) bits |= v.slotsInUse();
+        return bits;
+    }
+
+    void render (const RouteTable& rt, int n, float level, float pan, float width, float rateMul, const SlotGains& sg)
     {
         for (auto& v : voices)
             if (v.isActive())
-                v.render (L, R, n, level, pan, width, rateMul, sg);
+                v.render (rt, n, level, pan, width, rateMul, sg);
     }
 
 private:

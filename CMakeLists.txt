@@ -42,6 +42,7 @@ target_sources(breakCloud PRIVATE
 target_include_directories(breakCloud PRIVATE Source)
 
 target_compile_definitions(breakCloud PUBLIC
+    JUCE_USE_MP3AUDIOFORMAT=1
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
@@ -60,11 +61,11 @@ target_link_libraries(breakCloud
 option(BREAKCLOUD_TESTS "Build the headless engine test" OFF)
 if(BREAKCLOUD_TESTS)
     juce_add_console_app(breakCloudTest PRODUCT_NAME "breakCloudTest")
-    target_sources(breakCloudTest PRIVATE tests/EngineTest.cpp
+    target_sources(breakCloudTest PRIVATE tests/EngineTest.cpp tests/SensitivityTest.cpp tests/LoadingTest.cpp tests/RoutingTest.cpp
         Source/PluginProcessor.cpp Source/PluginEditor.cpp
         Source/engine/BreakEngine.cpp Source/engine/SampleAnalysis.cpp)
     target_include_directories(breakCloudTest PRIVATE Source)
-    target_compile_definitions(breakCloudTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_compile_definitions(breakCloudTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1)
     target_link_libraries(breakCloudTest PRIVATE juce::juce_audio_utils juce::juce_dsp
                           juce::juce_recommended_config_flags)
 endif()

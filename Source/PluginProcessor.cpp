@@ -46,25 +46,73 @@ void BreakCloudProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 }
 
 //==============================================================================
-bool BreakCloudProcessor::setSlotFile (int slot, const juce::File& file, bool guessBeats)
+juce::File BreakCloudProcessor::logFile()
+{
+    return juce::File::getSpecialLocation (juce::File::userApplicationDataDirectory)
+               .getChildFile ("breakCloud").getChildFile ("breakCloud.log");
+}
+
+void BreakCloudProcessor::setLoadMessage (const juce::String& text, bool isError)
+{
+    loadMessage = text;
+    loadMessageIsError = isError;
+    ++loadMessageVersion;
+
+    auto f = logFile();
+    f.getParentDirectory().createDirectory();
+    if (f.getSize() > 512 * 1024) f.deleteFile();
+    f.appendText (juce::Time::getCurrentTime().toString (true, true) + "  " + (isError ? "ERROR " : "") + text + "\n");
+}
+
+juce::Array<juce::File> BreakCloudProcessor::filesFromText (const juce::String& text)
+{
+    juce::Array<juce::File> out;
+    juce::StringArray lines;
+    lines.addLines (text);
+    for (auto line : lines)
+    {
+        line = line.trim().unquoted();
+        if (line.startsWithIgnoreCase ("file:"))
+            line = juce::URL (line).getLocalFile().getFullPathName();
+        if (line.isNotEmpty() && juce::File::isAbsolutePath (line))
+            out.add (juce::File (line));
+    }
+    return out;
+}
+
+int BreakCloudProcessor::pointAtPosition (int slot, double norm) const
+{
+    if (owned == nullptr) return -1;
+    const auto* sd = owned->get (slot);
+    if (sd == nullptr) return -1;
+    return owned->pointAt (slot, juce::jlimit (0.0, 1.0, norm) * sd->length());
+}
+
+bool BreakCloudProcessor::setSlotFile (int slot, const juce::File& fileIn, bool guessBeats)
 {
     if (slot < 0 || slot >= bc::kNumSamples) return false;
 
-    std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
-    if (reader == nullptr)
+    // Live's analysis files (.asd) sit next to the audio: load the audio instead
+    juce::File file = fileIn;
+    if (file.hasFileExtension (".asd"))
+        file = file.getParentDirectory().getChildFile (file.getFileNameWithoutExtension());
+
+    auto loaded = bc::readAudioFile (formats, file, 60);
+    if (! loaded.ok())
+    {
+        setLoadMessage ("Cannot load " + file.getFileName() + ": " + loaded.error, true);
         return false;
+    }
 
-    const auto maxLen = (juce::int64) (reader->sampleRate * 60.0); // 60 s limit
-    const int len = (int) juce::jmin (reader->lengthInSamples, maxLen);
-    const int nch = (int) juce::jlimit (1u, 2u, reader->numChannels);
-
-    juce::AudioBuffer<float> audio (nch, len);
-    reader->read (&audio, 0, len, 0, true, nch > 1);
-
-    auto sd = bc::analyseSample (std::move (audio), reader->sampleRate, file.getFileNameWithoutExtension());
+    auto sd = bc::analyseSample (std::move (loaded.audio), loaded.sampleRate, file.getFileNameWithoutExtension());
     if (sd->length() <= 1024 || sd->basePoints.empty())
+    {
+        setLoadMessage ("Cannot load " + file.getFileName() + ": too short", true);
         return false;
+    }
     sd->file = file;
+    setLoadMessage ("Loaded " + file.getFileName() + " into S" + juce::String (slot + 1)
+                        + (loaded.how == "normal" ? juce::String() : " (" + loaded.how + ")"), false);
 
     // UI copies
     auto& info = slotInfo[(size_t) slot];
@@ -84,6 +132,7 @@ bool BreakCloudProcessor::setSlotFile (int slot, const juce::File& file, bool gu
         info.onsetsNorm.push_back ((float) o / (float) sd->length());
     info.name = sd->name;
     info.file = file;
+    info.missing = false;
 
     if (guessBeats)
         slotBeats[(size_t) slot].store (sd->guessedBeats);
@@ -93,16 +142,44 @@ bool BreakCloudProcessor::setSlotFile (int slot, const juce::File& file, bool gu
     return true;
 }
 
-int BreakCloudProcessor::addSamples (const juce::Array<juce::File>& files)
+int BreakCloudProcessor::addSamples (const juce::Array<juce::File>& filesIn)
 {
-    int loaded = 0;
-    int slot = 0;
+    // Expand folders (their audio files, sorted by name), skip Live's .asd files when the audio is also there
+    juce::Array<juce::File> files;
+    for (auto& f : filesIn)
+    {
+        if (f.isDirectory())
+        {
+            auto inside = f.findChildFiles (juce::File::findFiles, false, formats.getWildcardForAllFormats());
+            inside.sort();
+            files.addArray (inside);
+        }
+        else
+        {
+            files.add (f);
+        }
+    }
+
+    int loaded = 0, failed = 0, slot = 0;
+    juce::String lastError;
     for (auto& f : files)
     {
+        if (f.hasFileExtension (".asd") && files.contains (f.getParentDirectory().getChildFile (f.getFileNameWithoutExtension())))
+            continue;
         while (slot < bc::kNumSamples && slotData[(size_t) slot] != nullptr) ++slot;
-        if (slot >= bc::kNumSamples) break;
+        if (slot >= bc::kNumSamples)
+        {
+            setLoadMessage ("All 8 sample slots are full. Remove a sample first.", true);
+            break;
+        }
         if (setSlotFile (slot, f, true)) ++loaded;
+        else { ++failed; lastError = loadMessage; }
     }
+
+    if (failed > 0 && loaded > 0)
+        setLoadMessage ("Loaded " + juce::String (loaded) + ", failed " + juce::String (failed) + ". " + lastError, true);
+    else if (failed > 0)
+        setLoadMessage (lastError, true);
     return loaded;
 }
 
@@ -153,6 +230,16 @@ void BreakCloudProcessor::rebuildSet()
 
 void BreakCloudProcessor::timerCallback()
 {
+    processPendingLoads();
+
+    const auto now = juce::Time::getMillisecondCounter();
+    graveyard.erase (std::remove_if (graveyard.begin(), graveyard.end(),
+                                     [now] (const Retired& r) { return now - r.time > 2000; }),
+                     graveyard.end());
+}
+
+void BreakCloudProcessor::processPendingLoads()
+{
     std::vector<PendingSlot> todo;
     {
         const juce::ScopedLock sl (pendingLock);
@@ -160,14 +247,22 @@ void BreakCloudProcessor::timerCallback()
     }
     for (auto& p : todo)
     {
-        if (p.file.existsAsFile() && setSlotFile (p.slot, p.file, false))
+        if (setSlotFile (p.slot, p.file, false))
+        {
             setSlotBeats (p.slot, p.beats);
+        }
+        else if (p.slot >= 0 && p.slot < bc::kNumSamples)
+        {
+            // Keep the slot as "missing", so the session keeps the path and the user can relink it
+            auto& info = slotInfo[(size_t) p.slot];
+            info = {};
+            info.name = p.file.getFileNameWithoutExtension();
+            info.file = p.file;
+            info.missing = true;
+            setSlotBeats (p.slot, p.beats);
+            ++sampleVersion;
+        }
     }
-
-    const auto now = juce::Time::getMillisecondCounter();
-    graveyard.erase (std::remove_if (graveyard.begin(), graveyard.end(),
-                                     [now] (const Retired& r) { return now - r.time > 2000; }),
-                     graveyard.end());
 }
 
 //==============================================================================
@@ -216,7 +311,7 @@ void BreakCloudProcessor::getStateInformation (juce::MemoryBlock& destData)
     juce::ValueTree samples ("SAMPLES");
     for (int i = 0; i < bc::kNumSamples; ++i)
     {
-        if (! slotInfo[(size_t) i].used()) continue;
+        if (slotInfo[(size_t) i].name.isEmpty()) continue;   // used or missing: keep the path
         juce::ValueTree s ("SLOT");
         s.setProperty ("index", i, nullptr);
         s.setProperty ("path", slotInfo[(size_t) i].file.getFullPathName(), nullptr);

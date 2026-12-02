@@ -5,16 +5,35 @@ using namespace bc::ui;
 
 namespace
 {
-constexpr int kTop = 40, kInfo = 40, kPerf = 84, kRight = 470, kWave = 64;
+constexpr int kTop = 40, kInfo = 40, kPerf = 84, kRight = 470, kSplit = 7;
 }
 
 BreakCloudEditor::BreakCloudEditor (BreakCloudProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), registry (p), cloud (p), wave (p), accordion (p, registry), info (p, registry)
+    : AudioProcessorEditor (&p), proc (p), registry (p), cloud (p), samples (p), accordion (p, registry), info (p, registry)
 {
     setLookAndFeel (&lnf);
 
     addAndMakeVisible (cloud);
-    addAndMakeVisible (wave);
+    addAndMakeVisible (samples);
+    addAndMakeVisible (split);
+    sampleShare = (float) (double) proc.apvts.state.getProperty ("sampleShare", 0.24);
+    split.onDrag = [this] (int dy)
+    {
+        const int leftH = getHeight() - kTop - kInfo - kPerf;
+        sampleShare = juce::jlimit (0.1f, 0.85f, sampleShare - (float) dy / (float) juce::jmax (1, leftH));
+        proc.apvts.state.setProperty ("sampleShare", sampleShare, nullptr);
+        resized();
+    };
+
+    cloudButton.setClickingTogglesState (true);
+    cloudButton.setColour (juce::TextButton::buttonOnColourId, col::line);
+    cloudButton.onClick = [this] { setCloudVisible (cloudButton.getToggleState()); };
+    cloudButton.setColour (juce::TextButton::textColourOnId, col::white);
+    cloudButton.setColour (juce::TextButton::textColourOffId, col::dim);
+    tagHelp (cloudButton, "Cloud view",
+             "Shows or hides the 3D cloud. Hidden, it uses no CPU for drawing, and the sample view gets the space. "
+             "The cloud and physics still run and sound the same.");
+    addAndMakeVisible (cloudButton);
     addAndMakeVisible (accordion);
     addAndMakeVisible (info);
 
@@ -42,6 +61,9 @@ BreakCloudEditor::BreakCloudEditor (BreakCloudProcessor& p)
     addAndMakeVisible (initButton);
 
     summary.setFont (mono (11.0f));
+    tagHelp (summary, "Status",
+             "Shows the loaded samples. After a drop or a load, it shows the result (or why a file could not load) for 8 seconds. "
+             "Every load is also written to " + BreakCloudProcessor::logFile().getFullPathName());
     summary.setColour (juce::Label::textColourId, col::text);
     addAndMakeVisible (summary);
 
@@ -67,6 +89,12 @@ BreakCloudEditor::BreakCloudEditor (BreakCloudProcessor& p)
 
     // Listen to every child for hover, so the info bar can follow the mouse
     addMouseListener (this, true);
+
+    const bool cloudOn = (bool) proc.apvts.state.getProperty ("cloudVisible", true);
+    cloudButton.setToggleState (cloudOn, juce::dontSendNotification);
+    cloudButton.setButtonText (cloudOn ? "CLOUD ON" : "CLOUD OFF");
+    cloud.setVisible (cloudOn);
+    split.setVisible (cloudOn);
 
     setSize (1280, 800);
     startTimerHz (30);
@@ -98,6 +126,8 @@ void BreakCloudEditor::resized()
     auto top = b.removeFromTop (kTop).reduced (8, 7);
     top.removeFromLeft (132);
     addButton.setBounds (top.removeFromLeft (64));
+    top.removeFromLeft (6);
+    cloudButton.setBounds (top.removeFromLeft (86));
     top.removeFromLeft (10);
     initButton.setBounds (top.removeFromRight (64));
     top.removeFromRight (12);
@@ -120,8 +150,17 @@ void BreakCloudEditor::resized()
     accordion.setBounds (right);
     b.removeFromRight (1);
 
-    wave.setBounds (b.removeFromBottom (kWave));
-    cloud.setBounds (b);
+    if (cloud.isVisible())
+    {
+        const int sh = juce::jlimit (60, juce::jmax (60, b.getHeight() - 120), (int) (b.getHeight() * sampleShare));
+        samples.setBounds (b.removeFromBottom (sh));
+        split.setBounds (b.removeFromBottom (kSplit));
+        cloud.setBounds (b);
+    }
+    else
+    {
+        samples.setBounds (b);
+    }
 }
 
 void BreakCloudEditor::updateInfo (juce::Component* c)
@@ -135,8 +174,32 @@ void BreakCloudEditor::updateInfo (juce::Component* c)
     info.clear();
 }
 
+void BreakCloudEditor::setCloudVisible (bool on)
+{
+    cloudButton.setButtonText (on ? "CLOUD ON" : "CLOUD OFF");
+    proc.apvts.state.setProperty ("cloudVisible", on, nullptr);
+    cloud.setVisible (on);
+    split.setVisible (on);
+    resized();
+}
+
 void BreakCloudEditor::updateSummary()
 {
+    // A load message (success or error) shows for 8 seconds, then the normal summary
+    if (shownMessage != proc.loadMessageVersion)
+    {
+        shownMessage = proc.loadMessageVersion;
+        messageAt = juce::Time::getMillisecondCounter();
+    }
+    if (messageAt != 0 && juce::Time::getMillisecondCounter() - messageAt < 8000 && proc.loadMessage.isNotEmpty())
+    {
+        summary.setText (proc.loadMessage, juce::dontSendNotification);
+        summary.setColour (juce::Label::textColourId, proc.loadMessageIsError ? juce::Colour (0xffff6a50) : col::mod);
+        summary.setTooltip ("Log: " + BreakCloudProcessor::logFile().getFullPathName());
+        return;
+    }
+    summary.setColour (juce::Label::textColourId, col::text);
+
     int used = 0, points = proc.vis.numPoints.load();
     juce::StringArray names;
     for (auto& s : proc.slotInfo)
@@ -170,7 +233,7 @@ void BreakCloudEditor::timerCallback()
 
 void BreakCloudEditor::openFileChooser()
 {
-    chooser = std::make_unique<juce::FileChooser> ("Add samples", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+    chooser = std::make_unique<juce::FileChooser> ("Add samples", juce::File(), "*.wav;*.aif;*.aiff;*.aifc;*.flac;*.mp3;*.ogg");
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
                               | juce::FileBrowserComponent::canSelectMultipleItems,
                           [this] (const juce::FileChooser& fc) { proc.addSamples (fc.getResults()); });
@@ -178,11 +241,18 @@ void BreakCloudEditor::openFileChooser()
 
 bool BreakCloudEditor::isInterestedInFileDrag (const juce::StringArray& files)
 {
-    for (auto& f : files)
-        if (f.endsWithIgnoreCase (".wav") || f.endsWithIgnoreCase (".aif") || f.endsWithIgnoreCase (".aiff")
-            || f.endsWithIgnoreCase (".flac"))
-            return true;
-    return false;
+    // Accept every file and folder: the loader decides, and reports why a file cannot be used
+    return ! files.isEmpty();
+}
+
+bool BreakCloudEditor::isInterestedInTextDrag (const juce::String& text)
+{
+    return ! BreakCloudProcessor::filesFromText (text).isEmpty();
+}
+
+void BreakCloudEditor::textDropped (const juce::String& text, int, int)
+{
+    proc.addSamples (BreakCloudProcessor::filesFromText (text));
 }
 
 void BreakCloudEditor::filesDropped (const juce::StringArray& files, int, int)

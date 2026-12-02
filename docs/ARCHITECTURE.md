@@ -77,8 +77,8 @@ Each probe keeps the **8 nearest points** inside its catch radius, nearest first
 
 On each grid tick (`Quantize`: 1/4 to 1/32), each active playhead does this:
 
-1. Roll `Density`. If the roll fails, keep playing.
-2. Roll `Jump × Amen × 2`. If the roll succeeds and the probe holds a point, jump to that point. With `Snap` on, jump to the start of that point's slice.
+1. Roll `Density`. If the roll fails, keep playing. (A playhead that plays nothing always starts.)
+2. Roll `Amen × Jump`. If the roll succeeds and the probe holds a point, jump to that point. With `Snap` on, jump to the start of that point's slice.
 3. If not, jump to the correct position in the sequence sample for this beat. This keeps the break in time with the host. The sequence sample is the Source slot, or the first loaded slot when Source is All.
 4. Start `Voices` grains (1–8). Voice 1 plays the target from step 2 or 3. Voice k plays the next caught point. If the probe holds too few points, the voice doubles the target. `Spray` offsets each start by up to ±2 ticks. `Width` spreads the voices in stereo around `Pan`. Each voice gets 1/√N of the level, so more voices do not get much louder.
 5. Apply `Break` effects to each voice: octave jumps, reverse, and stutter loops (1/2, 1/3, 1/4 or 1/8 of a tick).
@@ -101,7 +101,11 @@ After each block the engine publishes, for every voice, the point that contains 
 
 ### 4.3 Defaults
 
-Amen 0.75 and Jump 0.75 give a jump chance of 1 when the probe holds a point. Snap is off, so a jump plays the caught grain and not the start of its slice. With these defaults, the probe position decides what you hear. A re-trigger starts a new tap and fades the old tap out over 4 ms. This prevents clicks. `Grain` sets a gate, so short values give a granular sound.
+The defaults add nothing to the sample: Amen 0 (no jumps), Break 0, Stutter 0, Reverse 0, Turbulence 0, Kick 0, Warp 0, Density 1, Jump 1, an empty matrix, and Run Mode Transport. So playhead 1 retriggers on each tick at the correct position of sample 1. The 4 ms crossfade between identical audio is transparent, and the result is the plain sample in time with the host.
+
+Amen is the master amount of cloud control, and Jump sets it per playhead. Snap is off, so a jump plays the caught grain and not the start of its slice.
+
+The control sensitivity test (`tests/SensitivityTest.cpp`) checks these defaults, and checks that each main control changes what plays. A re-trigger starts a new tap and fades the old tap out over 4 ms. This prevents clicks. `Grain` sets a gate, so short values give a granular sound.
 
 **Tapestop** can start on beat 4 of a bar. It slows all playheads to zero over one beat. It always ends at the next bar.
 
@@ -143,6 +147,23 @@ Effects that are off (mix 0, crush at 16 bit and rate 0, filter Off) are skipped
 
 Solo and mute are bool host parameters: `ph1_mute`…`ph4_solo` and `smp1_mute`…`smp8_solo`. In each chunk, `updateSoloMute()` calculates which samples and playheads are heard. A sample or playhead is heard if it is not muted and either nothing is soloed or it is soloed. Each sample slot and each playhead has a gain that moves to 0 or 1 in a linear ramp over 128 samples. Each tap multiplies its sample's slot gain by its playhead's gain, ramped per sample inside the chunk. Probes skip points of samples that are not heard. For Source = All, the sequence sample is the first sample that is heard.
 
+### 5.2 Sample levels and per-route effects
+
+**Gains.** `updateSoloMute()` multiplies the solo/mute ramp of each slot by its Pre gain. The Pre gain ramps from the value of the last chunk. A Pre value of −35.9 dB or lower gives gain 0, and the slot counts as not heard (probes skip it, like mute). In the first chunk after `prepare()`, all slot, head and Pre gains start at their targets, so a sample that is muted in a saved session does not play for 128 samples.
+
+**Routes.** A route is one pair (slot, effect mask). The mask has one bit per block (F D T Y R) and is `sampleMask[slot] & headMask[head]`. `BreakEngine` has 10 routes. Each route has its own `FxChain` and a stereo chunk buffer. All are allocated in `prepare()`.
+
+Per chunk:
+
+1. `updateFxMasks()` reads the switch parameters.
+2. Each playhead renders its voices through a `RouteTable`. For each slot, the table points to the buffer of the route for (slot, mask). `routeFor()` finds a route or takes a free one, and calls `FxChain::reset()` on it (no allocation). If no route is free, the voice shares a route of the same slot (or route 0) and `routeOverflow` is set.
+3. Each active route runs its chain with `settings.enabledMask = mask` (`runLane` skips blocks that are not in the mask), multiplies by its Post gain (ramped), and adds to the output.
+4. A route that gets no input stays active until its output is below −100 dB for 2 s. Then it is free.
+
+The audition voice uses the route (slot, sample mask). `vis.activeRoutes` and `vis.routeOverflow` show the state.
+
+Note: a sample without switch changes still gets its own route. So with two samples and drive on, each sample drives its own chain. The sum of the drive outputs is not the same as the drive of the summed signal. This is intended: the Pre fader of one sample does not change the drive of the other.
+
 ## 6. LFOs and cloud sample and hold
 
 `Lfo::setPhase()` and `advance()` return true when a new cycle starts. For the S&H and Smooth shapes, the engine then calls `hold()` with a value from `cloudSample()`:
@@ -163,7 +184,7 @@ The matrix uses the same model as the modulation matrix in Ableton Wavetable and
 
 - 16 slots. Each slot has 3 host parameters: `Mod n Src`, `Mod n Dst`, `Mod n Amount`.
 - The engine adds `amount × source` to the **normalised** value of the destination. It then clamps the result to 0..1. Several slots can add to one destination.
-- Destinations: every float parameter (132 in total). The matrix amounts are not destinations, so the matrix cannot modulate itself.
+- Destinations: every float parameter (148 in total). The matrix amounts are not destinations, so the matrix cannot modulate itself.
 - Sources (29): LFO 1–4 (bipolar), Macro 1–8, Velocity, Note, Mod Wheel, Aftertouch, Pitch Bend, CC 20–23, Random (new value on each tick), Env Follow (the output level), Cloud Energy, Centroid X/Y, Collisions, Probe 1 X/Y.
 
 Because the slot amounts are host parameters, Ableton can automate the matrix. This gives two levels of modulation:
@@ -176,7 +197,7 @@ Code: `Source/engine/ModMatrix.h`, `Source/engine/Params.h`.
 
 ## 8. The parameter pool
 
-All values are in `Params.h`. In total there are 230 host parameters:
+All values are in `Params.h`. In total there are 307 host parameters:
 
 | Group | Count | Notes |
 |---|---|---|
@@ -190,10 +211,12 @@ All values are in `Params.h`. In total there are 230 host parameters:
 | Delay | 8 | Time, Mix, Feedback, Tone, Width, Low Cut, Wobble, Duck |
 | Reverb | 7 | Mix, Size, Damping, Width, Predelay, Low Cut, Freeze |
 | Sample solo / mute | 16 | S1–S8 Mute and Solo |
+| Sample levels | 16 | S1–S8 Pre and Post (−36..+12 dB, −36 = off) |
+| Effect switches | 8 × 5 + 4 × 5 | `smpN_fxF/D/T/Y/R`, `phN_fxF/D/T/Y/R` (bool, default on) |
 | Playheads | 4 × 20 | Probe X/Y/Z, Z Weight, Orbit, Orbit Rate, Catch, Density, Jump, Grain, Pitch, Reverse, Level, Pan, Voices, Spray, Width, Source, Mute, Solo |
 | Macros | 8 | Free values. Use them as matrix sources and map them in Ableton. |
 | LFOs | 4 × 5 | Rate, Shape, Sync, S&H Source, S&H Probe |
-| Clock | 3 | Quantize, Run Mode, Snap |
+| Clock | 4 | Quantize, Run Mode, Note Mode, Snap |
 | Matrix | 16 × 3 | |
 
 Each parameter also has a **group** (the UI section it is in) and a **help text** (shown in the info bar). Both are in `Params.h`, next to the range.
@@ -212,7 +235,7 @@ To add a parameter:
 
 | Input | Effect |
 |---|---|
-| Notes from C1 (36) up | Play slice `(note − 36) mod slices` of the playhead's sequence sample, on the next free playhead. The playhead stays on that slice while you hold the key. |
+| Notes from C1 (36) up | Depends on **Note Mode**. Trigger (default): the next free playhead jumps to slice `(note − 36) mod slices` of its sequence sample once, then follows the grid. Hold: the playhead stays on that slice while you hold the key (it skips ticks, so the cloud has no effect). Off: no jump. |
 | Velocity, note number | Sources |
 | CC 1 | Mod Wheel source |
 | CC 20–23 | CC sources |
@@ -222,7 +245,7 @@ To add a parameter:
 **Run Mode:**
 
 - **Free:** always runs. It uses the host tempo, or `Int BPM` when the host gives no tempo.
-- **Transport:** runs only when the host plays. It follows the host beat position.
+- **Transport** (default): runs only when the host plays. It follows the host beat position. If the host gives no beat position (standalone app), it runs like Free.
 - **Gate:** runs while you hold a note. The first note resets the clock to beat 0.
 
 ## 10. Threads
@@ -235,7 +258,21 @@ To add a parameter:
 - **Sample pool change:** the message thread analyses the new sample and builds a new `SampleSet` (it shares the unchanged `SampleData` objects). It then swaps an atomic pointer. It keeps the old set for 2 s before it deletes it. The audio thread never waits. On the swap, voices that play a sample that is still in the set keep playing. Voices that play a removed sample stop.
 - **Modulation display:** after each block, the engine writes the modulated value of every destination to `VisualState::modNorm`. The UI reads these at 30 fps.
 - **Visual state:** the audio thread writes point positions, probes and source values to relaxed atomics in `VisualState`. The UI reads them at 60 fps. Small tearing between points is acceptable.
-- **Restore state:** `setStateInformation` only stores the sample paths and beats. A timer on the message thread loads them.
+- **Restore state:** `setStateInformation` only stores the sample paths and beats. A timer on the message thread loads them (`processPendingLoads()`). A file that does not load becomes a **missing** slot: it keeps its path and beats, it is saved again, and it does not take part in the cloud.
+
+### 10.1 Loading files
+
+`engine/AudioFileReading.h`, `readAudioFile()`:
+
+1. `AudioFormatManager::createReaderFor (File)`. JUCE opens files with full sharing on Windows (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`).
+2. If that gives no reader or 1024 samples or fewer, read all bytes (`File::loadFileAsData`, then `std::ifstream`), and try the readers again from memory. RIFF data goes to the WAV reader only.
+3. For RIFF/WAVE data, `readWavLenient()` walks the chunks, reads `fmt ` (PCM 8/16/24/32-bit, float 32/64-bit, also WAVE_FORMAT_EXTENSIBLE), and takes the data size from the real file size when the header says 0, 0xFFFFFFFF or more than the file has. This is the state Live leaves a WAV file in while the file is still open after recording.
+
+Every result has a reason text. The processor shows it in the top bar (`loadMessage`) and appends it to `%APPDATA%\breakCloud\breakCloud.log`.
+
+Drops: the editor is a `FileDragAndDropTarget` and a `TextDragAndDropTarget`, and accepts any file. `addSamples()` expands folders, maps `.asd` files to their audio file, fills free slots in order, and reports how many loaded and why the others failed.
+
+JUCE on Windows receives only `CF_HDROP` (file lists) and `CF_UNICODETEXT` drags. A drag source that offers only virtual files (`CFSTR_FILEDESCRIPTOR`) does not arrive at all, so breakCloud cannot show a message for it. For such a source, use **+ ADD** or drop the file from Explorer.
 
 ## 11. User interface
 
@@ -256,7 +293,11 @@ The design follows patterns from plugins that show a lot of information:
 
 **Typing values.** `ModSlider` handles right-click (Ctrl-click on macOS): it opens a `TextEditor` on the control with the current value text. Enter and focus loss commit the value through `RangedAudioParameter::getValueForText` inside a change gesture, so the host records it. Escape cancels. The editor is deleted asynchronously, because the commit runs inside one of its own callbacks.
 
-**Point inspector.** `CloudView::mouseMove` finds the nearest projected point within 7 px. It reads the immutable fields of that point (start, slice, home) from the processor's current `SampleSet`, and the live position from `VisualState`. It writes a title and help text to its own properties before the editor's hover listener runs, so the info bar shows the point. A click without a drag stores the point index in `auditionRequest`. The engine picks it up at the next chunk and plays the grain once on a separate voice (350 ms, original pitch, no effects bypass).
+**Point inspector.** `CloudView::mouseMove` finds the nearest projected point within 7 px. It reads the immutable fields of that point (start, slice, home) from the processor's current `SampleSet`, and the live position from `VisualState`. It writes a title and help text to its own properties before the editor's hover listener runs, so the info bar shows the point. A click without a drag stores the point index in `auditionRequest`. The engine picks it up at the next chunk and plays the grain once on a separate voice (350 ms, original pitch). The audition goes through the effect chain.
+
+**Cloud on / off and split.** The editor keeps three UI properties in the plugin state: `cloudVisible`, `sampleShare` (the part of the left area for the sample view, 0.1 to 0.85) and the sample view's `sampleViewMode` and `sampleViewSlot`. A hidden `CloudView` stops its 60 fps timer (`visibilityChanged`). The engine does not change: physics and probes run whether the cloud is drawn or not.
+
+**Sample view.** `SampleView` reads `slotInfo` (message thread) for peaks, onsets and names, and `VisualState` for the playing voices. Lanes have a minimum height of 40 px and scroll with the mouse wheel. Focus draws one sample at full size. A click on its waveform calls `pointAtPosition()` (the point whose grain contains that position) and auditions that point.
 
 **Hover tracking.** Every control sets a `paramId` property (or `helpTitle` and `help` for other areas). The editor listens to mouse moves on all child components, walks up the component tree to the first component with one of these properties, and shows it in the info bar.
 

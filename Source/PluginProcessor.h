@@ -50,11 +50,21 @@ public:
         juce::File file;
         std::vector<float> peaks;      // 0..1 per bin
         std::vector<float> onsetsNorm; // 0..1
+        int cloudPoints = 0;           // points this sample has in the shared cloud
+        double seconds = 0.0;
+        double msPerPoint = 0.0;       // spacing between grain starts
         bool used() const { return name.isNotEmpty(); }
     };
     std::array<SlotInfo, bc::kNumSamples> slotInfo;
     bc::SlotBeats slotBeats;
     int sampleVersion = 0;
+
+    //==========================================================================
+    // Point inspector (message thread)
+    struct PointInfo { int slot = -1, slice = 0; double startSec = 0.0; float hx = 0, hy = 0, hz = 0; };
+    bool getPointInfo (int index, PointInfo& out) const;
+    /** Plays one point's grain once, at its own pitch. */
+    void auditionPoint (int index) { auditionRequest.store (index); }
 
     //==========================================================================
     // Resets (message thread)
@@ -77,6 +87,8 @@ private:
     std::unique_ptr<bc::SampleSet> owned;
     struct Retired { std::unique_ptr<bc::SampleSet> set; juce::uint32 time; };
     std::vector<Retired> graveyard;
+
+    std::atomic<int> auditionRequest { -1 };
 
     struct PendingSlot { int slot; juce::File file; int beats; };
     std::vector<PendingSlot> pending;

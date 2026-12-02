@@ -1,6 +1,6 @@
 # breakCloud
 
-A break-slicing instrument with a point cloud and physics. Each grain of a sample is a point in 3D (time × brightness × loudness). Physics moves the points. Orbiting probes catch them, and the caught points tell 4 playheads where to jump on the grid. Each playhead can play up to 8 grains at the same time, from up to 8 samples. When physics moves a point, its grain plays with a different pitch, pan and level. A built-in chain (filter, drive, crush, tunnel, delay, reverb) follows. About 180 controls are host parameters, and a 16-slot mod matrix connects LFOs, MIDI and physics sources to all of them.
+A break-slicing instrument with a point cloud and physics. Each grain of a sample is a point in 3D (time × brightness × loudness). Physics moves the points. Orbiting probes catch them, and the caught points tell 4 playheads where to jump on the grid. Each playhead can play up to 8 grains at the same time, from up to 8 samples. When physics moves a point, its grain plays with a different pitch, pan and level. A built-in effect chain (filter, drive, crush, tunnel, delay, reverb) follows. It has 8 routings, and the routing can be modulated. 230 controls are host parameters, and a 16-slot mod matrix connects LFOs, MIDI and physics sources to 132 of them.
 
 Personal research project. Inspired by the Infinite Digits AMENBREAK VST.
 
@@ -69,6 +69,18 @@ A VST3 plugin on Windows is a folder (`breakCloud.vst3\Contents\x86_64-win\break
 6. Turn up a playhead's **Voices** to layer more caught grains on each tick.
 7. Play MIDI notes from C1 up to play slices directly.
 
+## What is a point?
+
+A point is **one place in a sample** where a grain can start. When you load a sample, breakCloud cuts it into short, equal steps and makes one point for each step. Each point stores:
+
+- its **start** in the sample (where its grain begins),
+- its **slice** (the drum hit it belongs to),
+- its **home** in the cube: time (x), brightness (y) and loudness (z), measured from the audio at that place.
+
+So the point count is the number of places in your samples that the probes can choose from. It is **not** the number of samples. One sample has up to 1024 points (a minimum spacing of 256 samples, about 6 ms). The whole cloud has up to 2048 points, shared equally between the loaded samples. The Samples section shows each sample's count and the spacing (for example "1024 pts 6.9 ms").
+
+**To learn the cloud:** hover a dot to see which sample, time and slice it is, where its home is and how far physics moved it. Click a dot to hear its grain.
+
 ## How the cloud drives the sound
 
 Each point is one short grain of a sample. A point plays **its own grain**, wherever physics moves it.
@@ -84,21 +96,47 @@ Physics changes the sound in three ways:
 - **How it plays (Warp).** The distance of a point from its home changes its sound. **Warp Pitch**: up = higher, down = lower. **Warp Pan**: left or right of home = panned that way. **Warp Level**: towards the front = louder. Kicked points fly away from home, so you hear the kicks.
 - **Modulation.** Cloud Energy, Centroid, Collisions and the cloud-driven S&H LFOs are matrix sources.
 
+**Probe depth.** Each probe also has **Probe Z** (depth) and **Z Weight**. Depth is loudness: front = loud grains, back = quiet grains. With Z Weight 0 the probe ignores depth and catches by time and brightness only. With 1 it catches by full 3D distance. Shift-drag a probe's cross to move it in depth.
+
 **What you see.** A ring marks the point that each voice is playing now. Voice 1 also leaves a fading trail. In sequence mode the trail walks along the time axis. When the cloud drives, the ring jumps into the probe. The faint line from a probe goes to the nearest point it holds.
 
 **Snap** is off by default, so each point plays its own grain. With Snap on, a jump plays from the start of that grain's slice. That is tighter in time, but many points then share one sound.
 
 ## Effects
 
-The chain runs in this order: **Filter → Drive → Crush → Tunnel → Delay → Reverb**. Every effect control can be modulated by the matrix.
+There are five effect blocks: **F** = Filter, **D** = Drive / crush, **T** = Tunnel, **Y** = Delay, **R** = Reverb. Every float control can be modulated by the matrix.
 
 | Section | Controls |
 |---|---|
-| Filter | Type (Off, Low-pass, Band-pass, High-pass), Cutoff, Resonance |
-| Drive / crush | Drive (overdrive), Drive Tone, Crush Bits (16 = clean), Crush Rate (0 = off) |
-| Stutter / tape / tunnel | Stutter, Tapestop, Tunnel, Tunnel Freq, Tunnel FB |
-| Delay | Time (1/16 to 1 bar, synced), Mix, Feedback, Tone, Width (ping-pong) |
-| Reverb | Mix, Size, Damping, Width |
+| Filter | Type (Off, Low-pass, Band-pass, High-pass), Cutoff, Resonance, Drive (pre-filter saturation), Mix, Spread (stereo cutoff offset) |
+| Drive / crush | Type (Soft, Hard, Fold, Tube), Drive, Tone, Bias (asymmetry), Mix, Out; Crush Bits (16 = clean), Crush Rate (0 = off), Crush Mix |
+| Stutter / tape / tunnel | Stutter, Tapestop, Tape Length, Tunnel, Tunnel Freq, Tunnel FB, Tunnel Damp, Tunnel Spread |
+| Delay | Time (1/16 to 1 bar, synced), Mix, Feedback, Tone, Width (ping-pong), Low Cut, Wobble, Duck |
+| Reverb | Mix, Size, Damping, Width, Predelay, Low Cut, Freeze |
+
+### FX chain algorithms
+
+**FX Algo** (section "FX chain") selects the routing. Rows separated by `|` run in parallel and are mixed at the end. "dry" is the unprocessed signal.
+
+| Algo | Routing | Use |
+|---|---|---|
+| 1 | F > D > T > Y > R | Classic order |
+| 2 | D > F > T > Y > R | Drive first, the filter tames the distortion |
+| 3 | Y > R > F > D > T | Space first, then filter and drive the echoes and tail |
+| 4 | F > D > Y > R > T | Tunnel last: the whole space rings at the tunnel pitch |
+| 5 | R > Y > T > D > F | Reverse order |
+| 6 | F > D > T &#124; Y > R | Dry-ish break beside a pure space lane |
+| 7 | dry &#124; F > D &#124; T > Y > R | Parallel processing, the dry hit stays |
+| 8 | F &#124; D &#124; T &#124; Y &#124; R | Every effect in parallel |
+
+FX Algo is a float parameter, so the matrix, an Ableton LFO or automation can change it. On each change the chain fades out for about 3 ms, switches, and fades in. The diagram in the FX chain section shows the routing in use; bright boxes are effects that are on.
+
+## Solo and mute
+
+- **Samples.** Each row in the Samples section has **M** (mute) and **S** (solo). A muted sample is silent, and the probes do not catch its points, so the playheads play the other samples. When any sample is soloed, only soloed samples are caught and heard. Muted samples are dim in the cloud and the waveform lanes.
+- **Playheads.** Each playhead header has **M** and **S**. A muted playhead is silent, but its probe still moves and kicks points. When any playhead is soloed, only soloed playheads are heard.
+
+Solo and mute are host parameters, so you can automate them. They fade over about 3 ms, so they do not click.
 
 ## LFOs and cloud sample and hold
 
@@ -118,14 +156,20 @@ Each LFO has **Rate**, **Shape**, **Sync**, **S&H Source** and **S&H Probe**. Th
 
 By default, **LFO 4** is an S&H on 1/8 notes that reads the brightness of the point PH1 holds. Matrix slot 5 sends it to Filter Cutoff. Set the filter type to Low-pass to hear it.
 
+## Typing exact values
+
+**Right-click** any knob or slider (on macOS: Ctrl-click) to type a value. Press Enter to set it, or Escape to cancel. Units are optional: "1000", "1000 Hz" and "-6" work. For FX Algo, type 1–8.
+
+If typing does not reach the plugin in Ableton, click once in the plugin window first so it has keyboard focus.
+
 ## Using the interface
 
 | Area | What it does |
 |---|---|
 | Top bar | **+ ADD** loads samples. **QUANT**, **RUN** and **SNAP** set the grid. **INIT** resets all parameters (click twice within 3 s; samples stay loaded). |
-| Cloud | The point cloud, probes (coloured circles) and attractor (white ring). Points are tinted by sample when there is more than one. Small rings mark the points that are sounding now. |
+| Cloud | The point cloud, probes (coloured circles) and attractor (white ring). Points are tinted by sample when there is more than one. Small rings mark the points that are sounding now. Hover a point for its details. Click a point to hear it. |
 | Waveform lanes | One lane per sample, with slice ticks and one line per playing grain. |
-| Controls panel | Collapsible sections: Samples, Global, Physics, Cloud > sound, Stutter / tape / tunnel, Filter, Drive / crush, Delay, Reverb, Playhead 1–4, LFO 1–4, Macros, Mod matrix. Click a header to open or close it. **reset** sets that section to its defaults. **open all** / **close all** are at the top. The panel remembers which sections are open. |
+| Controls panel | Collapsible sections: Samples, Global, Physics, Cloud > sound, FX chain, Filter, Drive / crush, Stutter / tape / tunnel, Delay, Reverb, Playhead 1–4, LFO 1–4, Macros, Mod matrix. Click a header to open or close it. **reset** sets that section to its defaults. **open all** / **close all** are at the top. The panel remembers which sections are open. |
 | Info bar | Shows the control under the mouse: name, value, live modulated value, range, what it does, and which matrix slots move it. |
 | Performance strip | The main controls and the 8 macros, always visible. |
 
@@ -151,7 +195,7 @@ build-x64\breakCloudTest_artefacts\Release\breakCloudTest.exe            & rem s
 build-x64\breakCloudTest_artefacts\Release\breakCloudTest.exe mybreak.wav & rem your own break
 ```
 
-It checks that the audio is valid, the probes catch points, two samples load, a playhead plays several voices and both samples, the live LFO value reaches the UI, every voice reports the point it plays, the cloud S&H LFO changes value, and the full effects chain stays below clipping. It writes `breakCloud_test.wav` (8 bars of output) and `breakCloud_ui.png` (a picture of the UI). Set the environment variable `BC_OPEN` (for example `physics,ph2,matrix`) to choose which sections are open in the picture.
+It checks that the audio is valid, the probes catch points, two samples load, a playhead plays several voices and both samples, the live LFO value reaches the UI, every voice reports the point it plays, the cloud S&H LFO changes value, the full effects chain stays below clipping, a muted sample stops being played, all 8 FX algorithms run without errors, and a click on a point auditions it. It writes `breakCloud_test.wav` (8 bars of output) and `breakCloud_ui.png` (a picture of the UI). Set the environment variable `BC_OPEN` (for example `physics,ph2,matrix`) to choose which sections are open in the picture.
 
 ## Layout
 
@@ -168,20 +212,36 @@ Source/
     SampleData.h         sample data, the sample pool (SampleSet), cloud points
     SampleAnalysis.cpp   onset detection, point-cloud features, beat guess
     Playhead.h           multi-voice, multi-tap clickless sample playback
-    Effects.h            filter, drive/crush, synced delay, reverb
+    Effects.h            filter, drive/crush, synced delay, reverb, FxChain (8 routings)
     Lfo.h  Tunnel.h  VisualState.h
   ui/
     Style.h              look and feel, ModSlider (modulation drawing)
-    Controls.h           ModKnob, ParamChoice, ModRegistry
-    Sections.h           accordion, sections, samples panel, mod matrix panel
+    Controls.h           ModKnob, ParamChoice, ToggleChip (M/S), ModRegistry
+    Sections.h           accordion, sections, samples panel, FX chain panel, mod matrix panel
     InfoBar.h            hover help
-    CloudView.h          3D cloud and waveform lanes
+    CloudView.h          3D cloud, point inspector, audition, waveform lanes
     Panels.h             (removed in 0.2, can be deleted)
 tests/EngineTest.cpp
 docs/ARCHITECTURE.md
 ```
 
 ## Changelog
+
+### 0.4.0 (2026-12-02)
+
+- **Solo and mute** for each sample (M/S in the Samples rows) and each playhead (M/S in the headers). They are host parameters and fade without clicks. Probes do not catch muted samples.
+- **FX algorithms.** FX Algo selects 8 serial and parallel routings of Filter, Drive, Tunnel, Delay and Reverb. It can be modulated and switches with a short fade. The FX chain section shows a live routing diagram.
+- **More effect controls.**
+  - Filter: Drive, Mix, Spread.
+  - Drive: Type (Soft/Hard/Fold/Tube), Bias, Mix, Out. Crush: Mix.
+  - Tunnel: Damp, Spread. Tape: Length.
+  - Delay: Low Cut, Wobble, Duck.
+  - Reverb: Predelay, Low Cut, Freeze.
+- **Type a value.** Right-click any knob or slider (also the matrix amounts) to type an exact value.
+- **Probe Z and Z Weight** for each playhead. The probe catches in 3D (depth = loudness). Shift-drag to move a probe in depth.
+- **Point inspector.** Hover a point to see its sample, time, slice, home and displacement (with the Warp pitch). Click a point to hear its grain.
+- The Samples rows show the point count and spacing of each sample.
+- The README explains what a point is.
 
 ### 0.3.0 (2026-12-02)
 

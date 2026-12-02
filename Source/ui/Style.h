@@ -49,12 +49,69 @@ class ModSlider : public juce::Slider
 {
 public:
     using juce::Slider::Slider;
+    ~ModSlider() override { typeIn.reset(); }
 
     juce::String paramId;
+    juce::RangedAudioParameter* param = nullptr;   // set this to allow typing a value
     int dest = -1;          // mod matrix destination index (-1 = not a destination)
     float liveNorm = -1.0f;
     float lo = 0.0f, hi = 0.0f;
     bool modulated = false;
+
+    // Right-click (or Ctrl-click on macOS) opens a text box to type an exact value.
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        if (e.mods.isPopupMenu() && param != nullptr) { showTypeIn(); return; }
+        juce::Slider::mouseDown (e);
+    }
+    void mouseDrag (const juce::MouseEvent& e) override { if (! e.mods.isPopupMenu()) juce::Slider::mouseDrag (e); }
+    void mouseUp (const juce::MouseEvent& e) override   { if (! e.mods.isPopupMenu()) juce::Slider::mouseUp (e); }
+
+    void showTypeIn()
+    {
+        typeIn = std::make_unique<juce::TextEditor>();
+        auto& ed = *typeIn;
+        ed.setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 11.0f, juce::Font::plain)));
+        ed.setJustification (juce::Justification::centred);
+        ed.setColour (juce::TextEditor::backgroundColourId, juce::Colour (0xff111113));
+        ed.setColour (juce::TextEditor::outlineColourId, juce::Colour (0xffffb83d));
+        ed.setColour (juce::TextEditor::focusedOutlineColourId, juce::Colour (0xffffb83d));
+        ed.setColour (juce::TextEditor::textColourId, juce::Colour (0xfff2f2f2));
+        ed.setText (param->getCurrentValueAsText(), false);
+        addAndMakeVisible (ed);
+        ed.setBounds (getLocalBounds().withSizeKeepingCentre (juce::jmin (getWidth(), 96), 20));
+        ed.selectAll();
+        ed.grabKeyboardFocus();
+        committed = false;
+        ed.onReturnKey = [this] { commitTypeIn (true); };
+        ed.onFocusLost = [this] { commitTypeIn (true); };
+        ed.onEscapeKey = [this] { commitTypeIn (false); };
+    }
+
+private:
+    void commitTypeIn (bool apply)
+    {
+        if (committed || typeIn == nullptr) return;
+        committed = true;
+        if (apply)
+        {
+            const auto text = typeIn->getText().trim();
+            if (text.isNotEmpty())
+            {
+                const float norm = juce::jlimit (0.0f, 1.0f, param->getValueForText (text));
+                param->beginChangeGesture();
+                param->setValueNotifyingHost (norm);
+                param->endChangeGesture();
+            }
+        }
+        typeIn->setVisible (false);
+        // Delete the editor later: this function runs inside one of its own callbacks
+        juce::MessageManager::callAsync ([sp = juce::Component::SafePointer<ModSlider> (this)]
+                                         { if (sp != nullptr) sp->typeIn.reset(); });
+    }
+
+    std::unique_ptr<juce::TextEditor> typeIn;
+    bool committed = false;
 };
 
 //==============================================================================
@@ -99,7 +156,10 @@ public:
     void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour&, bool over, bool down) override
     {
         auto r = b.getLocalBounds().toFloat().reduced (0.5f);
-        g.setColour (down || b.getToggleState() ? col::line : col::panel);
+        if (b.getToggleState() && b.isColourSpecified (juce::TextButton::buttonOnColourId))
+            g.setColour (b.findColour (juce::TextButton::buttonOnColourId));
+        else
+            g.setColour (down || b.getToggleState() ? col::line : col::panel);
         g.fillRect (r);
         g.setColour (over ? col::dim : col::line);
         g.drawRect (r, 1.0f);

@@ -73,7 +73,7 @@ There are 4 playheads. Each playhead has one probe in the cloud.
 - `Catch` is the catch radius. In each chunk, the probe finds the nearest point in the x/y plane.
 - When the probe catches a new, calm point, it kicks the point away and the point glows. A point that glows cannot be kicked again until it calms down (about 0.35 s).
 
-Each probe keeps the **8 nearest points** inside its catch radius, nearest first. Each playhead has a **Source**: All, or one slot (S1–S8). With a slot selected, the probe only catches points from that sample.
+Each probe keeps the **8 nearest points** inside its catch radius, nearest first. The distance is `dx² + dy² + (Z Weight × dz)²`, where `dz` is the difference from **Probe Z**. So Z Weight 0 catches in the x/y plane (all loudness levels), and Z Weight 1 catches in a sphere. Each playhead has a **Source**: All, or one slot (S1–S8). With a slot selected, the probe only catches points from that sample.
 
 On each grid tick (`Quantize`: 1/4 to 1/32), each active playhead does this:
 
@@ -109,18 +109,39 @@ Amen 0.75 and Jump 0.75 give a jump chance of 1 when the probe holds a point. Sn
 
 ## 5. Effects
 
-`Effects.h`. The chain runs on each 32-sample chunk after the voices are summed:
+`Effects.h`. The chain runs on each 32-sample chunk after the voices are summed. `FxChain` holds one instance of each block and runs them in the order that **FX Algo** selects:
+
+- An algorithm is a list of **lanes**. Each lane is a list of blocks in series.
+- With more than one lane, each lane gets a copy of the input. The outputs are averaged, so lanes of bypassed effects give unity gain. An empty lane is the dry signal.
+- FX Algo is a stepped float (0–7), so the matrix can modulate it. When the rounded value changes, the chain ramps its output to 0 over 128 samples, switches the routing, and ramps back up. Delay and reverb tails keep their state during the switch.
+
+| Algo | Lanes |
+|---|---|
+| 1 | F D T Y R |
+| 2 | D F T Y R |
+| 3 | Y R F D T |
+| 4 | F D Y R T |
+| 5 | R Y T D F |
+| 6 | F D T / Y R |
+| 7 | (dry) / F D / T Y R |
+| 8 | F / D / T / Y / R |
+
+Blocks:
 
 | Stage | Implementation |
 |---|---|
-| Filter | Stereo TPT state-variable filter (LP / BP / HP), smoothed cutoff |
-| Drive | `tanh` with up to 40× gain, level compensation, one-pole tone low-pass |
-| Crush | Bit quantisation (2–16 bit) and sample-and-hold rate reduction (1–64×) |
-| Tunnel | Tuned feedback comb with a low-pass in the loop (`Tunnel.h`) |
-| Delay | Stereo delay synced to the host tempo, ping-pong crossfeed, darkening feedback, `tanh` in the loop, slow glide on tempo changes |
-| Reverb | `juce::Reverb`, with its internal dry ×2 and wet ×3 gains compensated |
+| Filter | Stereo TPT state-variable filter (LP / BP / HP), smoothed cutoff, `tanh` pre-drive, dry/wet mix, ± 1 octave stereo cutoff spread |
+| Drive | Four curves (soft `tanh`, hard clip, sine fold, asymmetric tube) with up to 40× gain, bias, level normalisation, DC blocker, one-pole tone low-pass, mix, output gain |
+| Crush | Bit quantisation (2–16 bit), sample-and-hold rate reduction (1–64×), mix |
+| Tunnel | Tuned feedback comb with an adjustable low-pass in the loop and up to one semitone of stereo detune (`Tunnel.h`) |
+| Delay | Stereo delay synced to the host tempo, ping-pong crossfeed, high cut and low cut in the feedback, 0.7 Hz wobble (up to 4 ms), ducking by the dry level, `tanh` in the loop, slow glide on tempo changes |
+| Reverb | Predelay (up to 200 ms) and low cut on the send, `juce::Reverb` 100 % wet (its internal ×3 wet gain compensated), freeze, dry/wet mix |
 
 Effects that are off (mix 0, crush at 16 bit and rate 0, filter Off) are skipped and cost no CPU.
+
+### 5.1 Solo and mute
+
+Solo and mute are bool host parameters: `ph1_mute`…`ph4_solo` and `smp1_mute`…`smp8_solo`. In each chunk, `updateSoloMute()` calculates which samples and playheads are heard. A sample or playhead is heard if it is not muted and either nothing is soloed or it is soloed. Each sample slot and each playhead has a gain that moves to 0 or 1 in a linear ramp over 128 samples. Each tap multiplies its sample's slot gain by its playhead's gain, ramped per sample inside the chunk. Probes skip points of samples that are not heard. For Source = All, the sequence sample is the first sample that is heard.
 
 ## 6. LFOs and cloud sample and hold
 
@@ -142,7 +163,7 @@ The matrix uses the same model as the modulation matrix in Ableton Wavetable and
 
 - 16 slots. Each slot has 3 host parameters: `Mod n Src`, `Mod n Dst`, `Mod n Amount`.
 - The engine adds `amount × source` to the **normalised** value of the destination. It then clamps the result to 0..1. Several slots can add to one destination.
-- Destinations: every float parameter (107 in total). The matrix amounts are not destinations, so the matrix cannot modulate itself.
+- Destinations: every float parameter (132 in total). The matrix amounts are not destinations, so the matrix cannot modulate itself.
 - Sources (29): LFO 1–4 (bipolar), Macro 1–8, Velocity, Note, Mod Wheel, Aftertouch, Pitch Bend, CC 20–23, Random (new value on each tick), Env Follow (the output level), Cloud Energy, Centroid X/Y, Collisions, Probe 1 X/Y.
 
 Because the slot amounts are host parameters, Ableton can automate the matrix. This gives two levels of modulation:
@@ -155,19 +176,21 @@ Code: `Source/engine/ModMatrix.h`, `Source/engine/Params.h`.
 
 ## 8. The parameter pool
 
-All values are in `Params.h`. In total there are 180 host parameters:
+All values are in `Params.h`. In total there are 230 host parameters:
 
 | Group | Count | Notes |
 |---|---|---|
 | Global | 4 | Amen, Break, Gain, Int BPM |
 | Physics | 9 | |
-| Stutter / tape / tunnel | 5 | |
+| Stutter / tape / tunnel | 8 | Stutter, Tapestop, Tape Length, Tunnel, Freq, FB, Damp, Spread |
+| FX chain | 1 | FX Algo |
 | Cloud > sound | 3 | Warp Pitch, Warp Pan, Warp Level |
-| Filter | 3 | Type, Cutoff, Resonance |
-| Drive / crush | 4 | Drive, Tone, Bits, Rate |
-| Delay | 5 | Time, Mix, Feedback, Tone, Width |
-| Reverb | 4 | Mix, Size, Damping, Width |
-| Playheads | 4 × 16 | Probe X/Y, Orbit, Orbit Rate, Catch, Density, Jump, Grain, Pitch, Reverse, Level, Pan, Voices, Spray, Width, Source |
+| Filter | 6 | Type, Cutoff, Resonance, Drive, Mix, Spread |
+| Drive / crush | 9 | Type, Drive, Tone, Bias, Mix, Out, Bits, Rate, Crush Mix |
+| Delay | 8 | Time, Mix, Feedback, Tone, Width, Low Cut, Wobble, Duck |
+| Reverb | 7 | Mix, Size, Damping, Width, Predelay, Low Cut, Freeze |
+| Sample solo / mute | 16 | S1–S8 Mute and Solo |
+| Playheads | 4 × 20 | Probe X/Y/Z, Z Weight, Orbit, Orbit Rate, Catch, Density, Jump, Grain, Pitch, Reverse, Level, Pan, Voices, Spray, Width, Source, Mute, Solo |
 | Macros | 8 | Free values. Use them as matrix sources and map them in Ableton. |
 | LFOs | 4 × 5 | Rate, Shape, Sync, S&H Source, S&H Probe |
 | Clock | 3 | Quantize, Run Mode, Snap |
@@ -230,6 +253,10 @@ The design follows patterns from plugins that show a lot of information:
 **Ableton Info View.** Live shows Info View text for its own devices. Max for Live devices set it with the `annotation` attribute of their UI objects. A VST3 has no way to send help text to Live: Live only gets the parameter names, units and ranges. So breakCloud has its own info bar. A Max for Live wrapper device that hosts breakCloud could add annotations, but it could only describe the controls of the wrapper, not the plugin window.
 
 **How the modulation range is calculated.** For each destination, the UI adds the amounts of all slots that target it. A bipolar source (LFO) with amount `a` adds `−|a| .. +|a|`. A unipolar source adds `0 .. a`. The range starts at the current knob position and is clamped to 0..1. This matches what the engine can reach.
+
+**Typing values.** `ModSlider` handles right-click (Ctrl-click on macOS): it opens a `TextEditor` on the control with the current value text. Enter and focus loss commit the value through `RangedAudioParameter::getValueForText` inside a change gesture, so the host records it. Escape cancels. The editor is deleted asynchronously, because the commit runs inside one of its own callbacks.
+
+**Point inspector.** `CloudView::mouseMove` finds the nearest projected point within 7 px. It reads the immutable fields of that point (start, slice, home) from the processor's current `SampleSet`, and the live position from `VisualState`. It writes a title and help text to its own properties before the editor's hover listener runs, so the info bar shows the point. A click without a drag stores the point index in `auditionRequest`. The engine picks it up at the next chunk and plays the grain once on a separate voice (350 ms, original pitch, no effects bypass).
 
 **Hover tracking.** Every control sets a `paramId` property (or `helpTitle` and `help` for other areas). The editor listens to mouse moves on all child components, walks up the component tree to the first component with one of these properties, and shows it in the info bar.
 

@@ -3,11 +3,12 @@
 namespace bc
 {
 void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTreeState& apvts,
-                           VisualState& v, const SlotBeats& beatsRef)
+                           VisualState& v, const SlotBeats& beatsRef, std::atomic<int>& auditionReq)
 {
     sr = sampleRate;
     vis = &v;
     slotBeats = &beatsRef;
+    auditionRequest = &auditionReq;
     matrix.prepare (apvts);
 
     auto idx = [this] (const juce::String& id)
@@ -29,7 +30,10 @@ void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTree
         ph[(size_t) i] = { idx (phId (i, "x")), idx (phId (i, "y")), idx (phId (i, "orbit")), idx (phId (i, "orbitRate")),
                            idx (phId (i, "catch")), idx (phId (i, "density")), idx (phId (i, "jump")), idx (phId (i, "grain")),
                            idx (phId (i, "pitch")), idx (phId (i, "reverse")), idx (phId (i, "level")), idx (phId (i, "pan")),
-                           idx (phId (i, "voices")), idx (phId (i, "spray")), idx (phId (i, "width")) };
+                           idx (phId (i, "voices")), idx (phId (i, "spray")), idx (phId (i, "width")),
+                           idx (phId (i, "z")), idx (phId (i, "zWeight")) };
+        phMute[(size_t) i] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (phId (i, "mute")));
+        phSolo[(size_t) i] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (phId (i, "solo")));
         phSource[(size_t) i] = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter (phId (i, "source")));
     }
     for (int i = 0; i < kNumMacros; ++i) iMacro[(size_t) i] = idx (macroId (i));
@@ -45,6 +49,19 @@ void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTree
     iDrive = idx ("drive"); iDriveTone = idx ("driveTone"); iCrushBits = idx ("crushBits"); iCrushRate = idx ("crushRate");
     iDelayMix = idx ("delayMix"); iDelayFb = idx ("delayFb"); iDelayTone = idx ("delayTone"); iDelayWidth = idx ("delayWidth");
     iReverbMix = idx ("reverbMix"); iReverbSize = idx ("reverbSize"); iReverbDamp = idx ("reverbDamp"); iReverbWidth = idx ("reverbWidth");
+    iFxAlgo = idx ("fxAlgo"); iFilterDrive = idx ("filterDrive"); iFilterMix = idx ("filterMix"); iFilterSpread = idx ("filterSpread");
+    iDriveBias = idx ("driveBias"); iDriveMix = idx ("driveMix"); iDriveOut = idx ("driveOut"); iCrushMix = idx ("crushMix");
+    iTunnelDamp = idx ("tunnelDamp"); iTunnelSpread = idx ("tunnelSpread"); iTapeLength = idx ("tapeLength");
+    iDelayLowCut = idx ("delayLowCut"); iDelayWobble = idx ("delayWobble"); iDelayDuck = idx ("delayDuck");
+    iReverbPredelay = idx ("reverbPredelay"); iReverbLowCut = idx ("reverbLowCut"); iReverbFreeze = idx ("reverbFreeze");
+    driveType = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("driveType"));
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        smpMute[(size_t) i] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("smp" + juce::String (i + 1) + "_mute"));
+        smpSolo[(size_t) i] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter ("smp" + juce::String (i + 1) + "_solo"));
+    }
+    slotAudible.fill (true); headAudible.fill (true);
+    slotGain.fill (1.0f); headGain.fill (1.0f);
     filterType = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("filterType"));
     delayTime  = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter ("delayTime"));
     for (int i = 0; i < kNumLfos; ++i)
@@ -58,11 +75,8 @@ void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTree
     snap     = dynamic_cast<juce::AudioParameterBool*>   (apvts.getParameter ("snap"));
 
     for (auto& h : heads) h.prepare (sr);
-    tunnel.prepare (sr);
-    filter.prepare (sr);
-    driveCrush.prepare (sr);
-    delay.prepare (sr);
-    reverb.prepare (sr);
+    fx.prepare (sr);
+    audition.prepare (juce::jmax (1, (int) (0.004 * sr)));
     std::fill (std::begin (noteToHead), std::end (noteToHead), -1);
     candCount.fill (0);
     locked.fill (false);
@@ -94,8 +108,66 @@ const SampleData* BreakEngine::sequenceSample (const SampleSet& set, int playhea
     if (source > 0)
         if (auto* sd = set.get (source - 1))
             return sd;
+    // All: the first sample that is heard (solo / mute), else the first loaded one
+    for (int i = 0; i < kNumSamples; ++i)
+        if (set.get (i) != nullptr && slotAudible[(size_t) i])
+            return set.get (i);
     const int first = set.firstUsed();
     return first >= 0 ? set.get (first) : nullptr;
+}
+
+//==============================================================================
+void BreakEngine::updateSoloMute (const SampleSet* set, int len)
+{
+    bool anySampleSolo = false, anyHeadSolo = false;
+    for (int i = 0; i < kNumSamples; ++i)
+        anySampleSolo = anySampleSolo || (smpSolo[(size_t) i]->get() && set != nullptr && set->get (i) != nullptr);
+    for (int i = 0; i < kNumPlayheads; ++i)
+        anyHeadSolo = anyHeadSolo || phSolo[(size_t) i]->get();
+
+    for (int i = 0; i < kNumSamples; ++i)
+        slotAudible[(size_t) i] = ! smpMute[(size_t) i]->get() && (! anySampleSolo || smpSolo[(size_t) i]->get());
+    for (int i = 0; i < kNumPlayheads; ++i)
+        headAudible[(size_t) i] = ! phMute[(size_t) i]->get() && (! anyHeadSolo || phSolo[(size_t) i]->get());
+
+    // Linear gain ramps (about 3 ms from 0 to 1), so solo / mute do not click
+    const float maxStep = (float) len / 128.0f;
+    std::array<float, kNumSamples> s0 {}, s1 {};
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        s0[(size_t) i] = slotGain[(size_t) i];
+        const float target = slotAudible[(size_t) i] ? 1.0f : 0.0f;
+        slotGain[(size_t) i] += juce::jlimit (-maxStep, maxStep, target - slotGain[(size_t) i]);
+        s1[(size_t) i] = slotGain[(size_t) i];
+    }
+    for (int h = 0; h < kNumPlayheads; ++h)
+    {
+        const float h0 = headGain[(size_t) h];
+        const float target = headAudible[(size_t) h] ? 1.0f : 0.0f;
+        headGain[(size_t) h] += juce::jlimit (-maxStep, maxStep, target - headGain[(size_t) h]);
+        for (int i = 0; i < kNumSamples; ++i)
+        {
+            chunkGains[(size_t) h].start[i] = s0[(size_t) i] * h0;
+            chunkGains[(size_t) h].end[i]   = s1[(size_t) i] * headGain[(size_t) h];
+        }
+    }
+}
+
+FxChain::Settings BreakEngine::fxSettings() const
+{
+    FxChain::Settings s;
+    s.algo = (int) std::lround (p (iFxAlgo));
+    s.filterType = filterType->getIndex();
+    s.filterCutoff = p (iFilterCutoff); s.filterRes = p (iFilterRes); s.filterDrive = p (iFilterDrive);
+    s.filterMix = p (iFilterMix); s.filterSpread = p (iFilterSpread);
+    s.drive = { p (iDrive), p (iDriveTone), p (iDriveBias), p (iDriveMix), p (iDriveOut), driveType->getIndex(),
+                p (iCrushBits), p (iCrushRate), p (iCrushMix) };
+    s.tunnel = p (iTunnel); s.tunnelFreq = p (iTunnelFreq); s.tunnelFb = p (iTunnelFb);
+    s.tunnelDamp = p (iTunnelDamp); s.tunnelSpread = p (iTunnelSpread);
+    s.delay = { p (iDelayMix), (float) delayTimeBeats (delayTime->getIndex()), p (iDelayFb), p (iDelayTone), p (iDelayWidth),
+                p (iDelayLowCut), p (iDelayWobble), p (iDelayDuck), bpmNow };
+    s.reverb = { p (iReverbMix), p (iReverbSize), p (iReverbDamp), p (iReverbWidth), p (iReverbPredelay), p (iReverbLowCut), p (iReverbFreeze) };
+    return s;
 }
 
 //==============================================================================
@@ -134,6 +206,21 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
         computeSources (dt, set);
         matrix.compute (src);
         bpmNow = host.hasBpm ? host.bpm : (double) p (iBpm);
+        updateSoloMute (set, len);
+
+        // Audition: a click on a point plays its grain once, at its own pitch
+        if (const int a = auditionRequest->exchange (-1); a >= 0 && set != nullptr && a < (int) set->points.size())
+        {
+            const auto& pt = set->points[(size_t) a];
+            if (auto* sd = set->get (pt.sample))
+            {
+                GrainStart g;
+                g.sample = sd; g.slot = pt.sample; g.pos = pt.start; g.rate = sd->sampleRate / sr;
+                g.gate = (int) (0.35 * sr); g.amp = 1.0f;
+                audition.trigger (g);
+                vis->auditionPt.store (a);
+            }
+        }
 
         const bool running = mode == 0 ? true : (mode == 1 ? host.playing : heldNotes > 0);
         const bool hasCloud = set != nullptr && ! set->points.empty();
@@ -165,7 +252,7 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
         wasRunning = running && hasCloud;
 
         if (tapeActive)
-            tapeMul = juce::jmax (0.0f, tapeMul - (float) (dt * bpmNow / 60.0));
+            tapeMul = juce::jmax (0.0f, tapeMul - (float) (dt * bpmNow / 60.0) / juce::jmax (0.25f, p (iTapeLength)));
 
         // Render
         float* l = L + start;
@@ -176,16 +263,24 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
         {
             auto& h = heads[(size_t) i];
             if (! h.isActive()) continue;
-            h.render (l, r, len, p (ph[(size_t) i].level), p (ph[(size_t) i].pan), p (ph[(size_t) i].width), tapeMul);
+            h.render (l, r, len, p (ph[(size_t) i].level), p (ph[(size_t) i].pan), p (ph[(size_t) i].width), tapeMul,
+                      chunkGains[(size_t) i]);
         }
 
-        // Effects chain: Filter -> Drive -> Crush -> Tunnel -> Delay -> Reverb
-        filter.process (l, r, len, filterType->getIndex(), p (iFilterCutoff), p (iFilterRes));
-        driveCrush.process (l, r, len, p (iDrive), p (iDriveTone), p (iCrushBits), p (iCrushRate));
-        tunnel.process (l, r, len, p (iTunnel), p (iTunnelFreq), p (iTunnelFb));
-        delay.process (l, r, len, p (iDelayMix), (float) delayTimeBeats (delayTime->getIndex()), bpmNow,
-                       p (iDelayFb), p (iDelayTone), p (iDelayWidth));
-        reverb.process (l, r, len, p (iReverbMix), p (iReverbSize), p (iReverbDamp), p (iReverbWidth));
+        if (audition.isActive())
+        {
+            SlotGains unity;
+            std::fill (std::begin (unity.start), std::end (unity.start), 1.0f);
+            std::fill (std::begin (unity.end), std::end (unity.end), 1.0f);
+            audition.render (l, r, len, 1.0f, 0.0f, 0.0f, 1.0f, unity);
+        }
+        else if (vis->auditionPt.load() >= 0)
+        {
+            vis->auditionPt.store (-1);
+        }
+
+        // Effects chain (FX Algo selects the routing)
+        fx.process (l, r, len, fxSettings());
 
         gainSmooth.setTargetValue (juce::Decibels::decibelsToGain (p (iGain)));
         float peak = 0.0f;
@@ -347,27 +442,27 @@ void BreakEngine::stepPhysics (SampleSet& set, float dt)
         const float hx = 0.5f + (pt.hx - 0.5f) * spread;
         const float hy = 0.5f + (pt.hy - 0.5f) * spread;
 
-        float fx = k * (hx - pt.x);
-        float fy = k * (hy - pt.y) - 2.0f * g;
-        float fz = k * (pt.hz - pt.z);
+        float forceX = k * (hx - pt.x);
+        float forceY = k * (hy - pt.y) - 2.0f * g;
+        float forceZ = k * (pt.hz - pt.z);
 
         if (std::abs (att) > 1.0e-6f)
         {
             const float dx = ax - pt.x, dy = ay - pt.y;
             const float inv = att * 0.2f / (dx * dx + dy * dy + 0.01f);
-            fx += dx * inv;
-            fy += dy * inv;
+            forceX += dx * inv;
+            forceY += dy * inv;
         }
         if (turb > 0.0f)
         {
-            fx += turb * std::sin (pt.y * 9.0f + t * 1.3f + pt.z * 4.0f);
-            fy += turb * std::cos (pt.x * 7.0f - t * 0.9f);
-            fz += turb * 0.5f * std::sin ((pt.x + pt.y) * 5.0f + t);
+            forceX += turb * std::sin (pt.y * 9.0f + t * 1.3f + pt.z * 4.0f);
+            forceY += turb * std::cos (pt.x * 7.0f - t * 0.9f);
+            forceZ += turb * 0.5f * std::sin ((pt.x + pt.y) * 5.0f + t);
         }
 
-        pt.vx = (pt.vx + fx * dt) * dampMul;
-        pt.vy = (pt.vy + fy * dt) * dampMul;
-        pt.vz = (pt.vz + fz * dt) * dampMul;
+        pt.vx = (pt.vx + forceX * dt) * dampMul;
+        pt.vy = (pt.vy + forceY * dt) * dampMul;
+        pt.vz = (pt.vz + forceZ * dt) * dampMul;
         pt.x += pt.vx * dt; pt.y += pt.vy * dt; pt.z += pt.vz * dt;
 
         auto bounce = [] (float& pos, float& vel)
@@ -405,8 +500,10 @@ void BreakEngine::updateProbes (SampleSet& set, float dt)
         probeX[(size_t) i] = juce::jlimit (0.0f, 1.0f, p (ix.x) + r * std::cos (orbitPhase[(size_t) i]));
         probeY[(size_t) i] = juce::jlimit (0.0f, 1.0f, p (ix.y) + r * std::sin (orbitPhase[(size_t) i]));
         probeR[(size_t) i] = p (ix.catchR);
+        probeZ[(size_t) i] = p (ix.z);
+        const float zw = p (ix.zWeight);
 
-        const float px = probeX[(size_t) i], py = probeY[(size_t) i];
+        const float px = probeX[(size_t) i], py = probeY[(size_t) i], pz = probeZ[(size_t) i];
         const float r2 = probeR[(size_t) i] * probeR[(size_t) i];
         const int source = phSource[(size_t) i]->getIndex() - 1;   // -1 = all samples
 
@@ -418,8 +515,9 @@ void BreakEngine::updateProbes (SampleSet& set, float dt)
         {
             const auto& pt = set.points[(size_t) j];
             if (source >= 0 && pt.sample != source) continue;
-            const float dx = pt.x - px, dy = pt.y - py;
-            const float d2 = dx * dx + dy * dy;
+            if (! slotAudible[(size_t) pt.sample]) continue;   // muted / not soloed samples are not caught
+            const float dx = pt.x - px, dy = pt.y - py, dz = (pt.z - pz) * zw;
+            const float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 >= r2) continue;
             if (count == kMaxVoices && d2 >= bestD[kMaxVoices - 1]) continue;
 
@@ -474,13 +572,15 @@ void BreakEngine::onTick (SampleSet& set, double tickBeat)
     const double div = quantizeBeats (quantize->getIndex());
 
     // Tapestop: may start on the last beat of a bar, always ends at the bar start
+    // Tapestop: decided at the bar start, starts Tape Length beats before the bar ends, ends at the next bar
     const double inBar = tickBeat - 4.0 * std::floor (tickBeat / 4.0);
     if (inBar < div * 0.5)
     {
         tapeActive = false;
         tapeMul = 1.0f;
+        tapeStartInBar = rng.nextFloat() < p (iTape) * (0.5f + 0.5f * brk) ? 4.0 - (double) p (iTapeLength) : 99.0;
     }
-    else if (std::abs (inBar - 3.0) < div * 0.5 && rng.nextFloat() < p (iTape) * (0.5f + 0.5f * brk))
+    else if (! tapeActive && inBar >= tapeStartInBar - div * 0.5)
     {
         tapeActive = true;
     }
@@ -605,6 +705,7 @@ void BreakEngine::triggerPlayhead (int i, SampleSet& set, const SampleData* sd, 
 
         GrainStart g;
         g.sample = vs;
+        g.slot = slotOf (set, vs);
         g.pos = vpos;
         g.rate = rate;
         g.gate = gate;
@@ -652,6 +753,8 @@ void BreakEngine::publish (SampleSet* set)
         vis->probes[base + 3].store (p (ph[(size_t) i].level), std::memory_order_relaxed);
         vis->probes[base + 4].store (candCount[(size_t) i] > 0 ? (float) cands[(size_t) i][0] : -1.0f, std::memory_order_relaxed);
         vis->probes[base + 5].store ((float) candCount[(size_t) i], std::memory_order_relaxed);
+        vis->probes[base + 6].store (probeZ[(size_t) i], std::memory_order_relaxed);
+        vis->headAudible[(size_t) i].store (headAudible[(size_t) i] ? 1 : 0, std::memory_order_relaxed);
 
         for (int v = 0; v < kMaxVoices; ++v)
         {
@@ -685,5 +788,8 @@ void BreakEngine::publish (SampleSet* set)
     vis->attractY.store (p (iAttractY), std::memory_order_relaxed);
     vis->attract.store (p (iAttract), std::memory_order_relaxed);
     vis->beat.store (beatPos, std::memory_order_relaxed);
+    vis->fxAlgo.store (fx.currentAlgo(), std::memory_order_relaxed);
+    for (int s = 0; s < kNumSamples; ++s)
+        vis->slotAudible[(size_t) s].store (slotAudible[(size_t) s] ? 1 : 0, std::memory_order_relaxed);
 }
 } // namespace bc

@@ -114,11 +114,23 @@ private:
     class Row : public juce::Component, public juce::FileDragAndDropTarget
     {
     public:
-        Row (SamplesPanel& o, int s) : owner (o), slot (s)
+        Row (SamplesPanel& o, int s) : owner (o), slot (s),
+              mute (o.proc, "smp" + juce::String (s + 1) + "_mute", "M", juce::Colour (0xffd04a3a)),
+              solo (o.proc, "smp" + juce::String (s + 1) + "_solo", "S", col::mod)
         {
             name.setFont (mono (11.0f));
             name.setInterceptsMouseClicks (false, false);
             addAndMakeVisible (name);
+
+            pts.setFont (mono (9.5f));
+            pts.setColour (juce::Label::textColourId, col::dim);
+            pts.setJustificationType (juce::Justification::centredRight);
+            tagHelp (pts, "Points",
+                     "How many points this sample has in the cloud, and the time between their grain starts. "
+                     "Each point is one place in the sample that a probe can catch and play.");
+            addAndMakeVisible (pts);
+            addAndMakeVisible (mute);
+            addAndMakeVisible (solo);
 
             beats.setSliderStyle (juce::Slider::IncDecButtons);
             beats.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 30, 20);
@@ -145,12 +157,18 @@ private:
             name.setColour (juce::Label::textColourId, info.used() ? col::text : col::dim);
             beats.setVisible (info.used());
             remove.setVisible (info.used());
+            mute.setVisible (info.used());
+            solo.setVisible (info.used());
+            pts.setVisible (info.used());
+            pts.setText (juce::String (info.cloudPoints) + " pts  " + juce::String (info.msPerPoint, 1) + " ms",
+                         juce::dontSendNotification);
             beats.setValue (owner.proc.slotBeats[(size_t) slot].load(), juce::dontSendNotification);
         }
 
         void paint (juce::Graphics& g) override
         {
-            g.setColour (col::sample (slot).withAlpha (owner.proc.slotInfo[(size_t) slot].used() ? 1.0f : 0.25f));
+            const bool heard = owner.proc.vis.slotAudible[(size_t) slot].load() != 0;
+            g.setColour (col::sample (slot).withAlpha (owner.proc.slotInfo[(size_t) slot].used() ? (heard ? 1.0f : 0.3f) : 0.25f));
             g.fillRect (2, getHeight() / 2 - 4, 8, 8);
             g.setColour (col::dim);
             g.setFont (mono (10.0f));
@@ -168,7 +186,13 @@ private:
             b.removeFromLeft (38);
             remove.setBounds (b.removeFromRight (22).reduced (0, 3));
             b.removeFromRight (4);
-            beats.setBounds (b.removeFromRight (96).reduced (0, 2));
+            beats.setBounds (b.removeFromRight (90).reduced (0, 2));
+            b.removeFromRight (4);
+            solo.setBounds (b.removeFromRight (20).reduced (0, 3));
+            b.removeFromRight (2);
+            mute.setBounds (b.removeFromRight (20).reduced (0, 3));
+            b.removeFromRight (4);
+            pts.setBounds (b.removeFromRight (100));
             name.setBounds (b);
         }
 
@@ -186,9 +210,10 @@ private:
     private:
         SamplesPanel& owner;
         int slot;
-        juce::Label name;
+        juce::Label name, pts;
         juce::Slider beats;
         juce::TextButton remove;
+        ToggleChip mute, solo;
         bool dragOver = false;
     };
 
@@ -241,6 +266,7 @@ public:
             r->srcA = std::make_unique<APVTS::ComboBoxAttachment> (proc.apvts, slotId (i, "src"), r->src);
             r->dstA = std::make_unique<APVTS::ComboBoxAttachment> (proc.apvts, slotId (i, "dst"), r->dst);
             r->amtA = std::make_unique<APVTS::SliderAttachment>   (proc.apvts, slotId (i, "amt"), r->amt);
+            r->amt.param = proc.apvts.getParameter (slotId (i, "amt"));
             tagParam (r->src, slotId (i, "src"));
             tagParam (r->dst, slotId (i, "dst"));
             tagParam (r->amt, slotId (i, "amt"));
@@ -305,7 +331,7 @@ private:
     {
         juce::Label num;
         juce::ComboBox src, dst;
-        juce::Slider amt;
+        ModSlider amt;
         juce::Rectangle<int> meter;
         std::unique_ptr<APVTS::ComboBoxAttachment> srcA, dstA;
         std::unique_ptr<APVTS::SliderAttachment> amtA;
@@ -316,11 +342,98 @@ private:
 };
 
 //==============================================================================
+/** FX Algo knob and a live diagram of the routing in use. */
+class ChainPanel : public juce::Component
+{
+public:
+    ChainPanel (BreakCloudProcessor& p, ModRegistry& reg) : proc (p), knob (p, reg, "fxAlgo", "ALGO")
+    {
+        addAndMakeVisible (knob);
+        tagHelp (*this, "Effect chain",
+                 "F = Filter, D = Drive / crush, T = Tunnel, Y = Delay, R = Reverb. Rows are parallel lanes that are mixed at the end; "
+                 "an empty row is the dry signal. Bright boxes are effects that are on. Right-click the ALGO knob to type 1-8.");
+    }
+
+    int heightFor (int) const { return 150; }
+
+    void resized() override { knob.setBounds (6, 10, 76, 66); }
+
+    void paint (juce::Graphics& g) override
+    {
+        const int algo = juce::jlimit (0, kNumFxAlgos - 1, proc.vis.fxAlgo.load());
+        const auto& lanes = FxChain::algos()[(size_t) algo].lanes;
+
+        auto area = getLocalBounds().reduced (8, 6).withTrimmedLeft (86);
+        g.setColour (col::white);
+        g.setFont (mono (11.0f, true));
+        g.drawText ("ALGO " + fxAlgoNames()[algo], area.removeFromTop (16), juce::Justification::centredLeft);
+        area.removeFromTop (4);
+
+        static const char* names[] = { "FILTER", "DRIVE", "TUNNEL", "DELAY", "VERB" };
+        const int laneH = juce::jmin (22, area.getHeight() / juce::jmax (1, (int) lanes.size()));
+        const int inX = area.getX(), outX = area.getRight();
+        const int busTop = area.getY() + laneH / 2, busBot = area.getY() + laneH * ((int) lanes.size() - 1) + laneH / 2;
+
+        g.setColour (col::dim);
+        g.fillRect (inX, busTop, 1, busBot - busTop + 1);
+        g.fillRect (outX - 1, busTop, 1, busBot - busTop + 1);
+        g.setFont (mono (9.0f));
+
+        for (size_t l = 0; l < lanes.size(); ++l)
+        {
+            const int y = area.getY() + (int) l * laneH;
+            const int cy = y + laneH / 2;
+            g.setColour (col::line);
+            g.fillRect (inX, cy, outX - inX, 1);
+
+            if (lanes[l].empty())
+            {
+                g.setColour (col::dim);
+                g.drawText ("dry", inX + 8, y, 40, laneH, juce::Justification::centredLeft);
+                continue;
+            }
+            const int boxW = 52, gap = 8;
+            int x = inX + 8;
+            for (int b : lanes[l])
+            {
+                const auto box = juce::Rectangle<int> (x, y + 3, boxW, laneH - 6);
+                const bool on = blockOn (b);
+                g.setColour (on ? col::mod.withAlpha (0.25f) : col::bg);
+                g.fillRect (box);
+                g.setColour (on ? col::mod : col::dim);
+                g.drawRect (box, 1);
+                g.drawText (names[b], box, juce::Justification::centred);
+                x += boxW + gap;
+            }
+        }
+    }
+
+private:
+    float raw (const char* id) const { auto* v = proc.apvts.getRawParameterValue (id); return v != nullptr ? v->load() : 0.0f; }
+
+    bool blockOn (int b) const
+    {
+        switch (b)
+        {
+            case FxChain::BlockF: return raw ("filterType") > 0.5f && raw ("filterMix") > 0.0f;
+            case FxChain::BlockD: return raw ("drive") > 0.001f || raw ("crushBits") < 15.9f || raw ("crushRate") > 0.001f;
+            case FxChain::BlockT: return raw ("tunnel") > 0.0001f;
+            case FxChain::BlockY: return raw ("delayMix") > 0.0001f;
+            case FxChain::BlockR: return raw ("reverbMix") > 0.0001f;
+            default: return false;
+        }
+    }
+
+    BreakCloudProcessor& proc;
+    ModKnob knob;
+};
+
+//==============================================================================
 /** One collapsible section. */
 class Section : public juce::Component
 {
 public:
-    enum class Kind { Params, Samples, Matrix };
+    enum class Kind { Params, Samples, Matrix, Chain };
 
     Section (BreakCloudProcessor& p, ModRegistry& reg, const juce::String& k, const juce::String& t,
              Kind kind, juce::Colour chipColour, std::function<void()> onLayout)
@@ -329,7 +442,17 @@ public:
         if (kind == Kind::Params)  { grid = std::make_unique<ParamGrid> (p, reg, key); body = grid.get(); }
         if (kind == Kind::Samples) { samples = std::make_unique<SamplesPanel> (p); body = samples.get(); }
         if (kind == Kind::Matrix)  { matrix = std::make_unique<MatrixPanel> (p, reg); body = matrix.get(); }
+        if (kind == Kind::Chain)   { chain = std::make_unique<ChainPanel> (p, reg); body = chain.get(); }
         addChildComponent (body);
+
+        if (isPlayheadKey (key))
+        {
+            const int i = key.getTrailingIntValue() - 1;
+            muteChip = std::make_unique<ToggleChip> (p, phId (i, "mute"), "M", juce::Colour (0xffd04a3a));
+            soloChip = std::make_unique<ToggleChip> (p, phId (i, "solo"), "S", col::mod);
+            addAndMakeVisible (*muteChip);
+            addAndMakeVisible (*soloChip);
+        }
 
         if (kind != Kind::Samples)
         {
@@ -353,6 +476,7 @@ public:
             if (grid)    h += grid->heightFor (width);
             if (samples) h += samples->heightFor (width);
             if (matrix)  h += matrix->heightFor (width);
+            if (chain)   h += chain->heightFor (width);
         }
         return h;
     }
@@ -400,8 +524,9 @@ public:
             const int i = key.getTrailingIntValue() - 1;
             const float level = proc.vis.probes[(size_t) (i * VisualState::probeFields + 3)].load();
             const int caught = (int) proc.vis.probes[(size_t) (i * VisualState::probeFields + 5)].load();
-            g.drawText (level < 0.001f ? juce::String ("off") : "holds " + juce::String (caught),
-                        statusArea, juce::Justification::centredRight);
+            const bool heard = proc.vis.headAudible[(size_t) i].load() != 0;
+            g.drawText (level < 0.001f ? juce::String ("off") : (! heard ? juce::String ("silent") : "holds " + juce::String (caught)),
+                        statusArea.withTrimmedRight (50), juce::Justification::centredRight);
         }
         else if (key == "samples")
         {
@@ -417,6 +542,11 @@ public:
     void resized() override
     {
         reset.setBounds (getWidth() - 58, 4, 50, kHeader - 8);
+        if (muteChip)
+        {
+            soloChip->setBounds (getWidth() - 84, 4, 22, kHeader - 8);
+            muteChip->setBounds (getWidth() - 108, 4, 22, kHeader - 8);
+        }
         body->setBounds (0, kHeader, getWidth(), getHeight() - kHeader);
     }
 
@@ -447,6 +577,8 @@ private:
     std::unique_ptr<ParamGrid> grid;
     std::unique_ptr<SamplesPanel> samples;
     std::unique_ptr<MatrixPanel> matrix;
+    std::unique_ptr<ChainPanel> chain;
+    std::unique_ptr<ToggleChip> muteChip, soloChip;
     juce::TextButton reset;
 };
 
@@ -468,9 +600,10 @@ public:
         add ("global", "Global", Section::Kind::Params);
         add ("physics", "Physics", Section::Kind::Params);
         add ("warp", "Cloud > sound", Section::Kind::Params);
-        add ("fx", "Stutter / tape / tunnel", Section::Kind::Params);
+        add ("chain", "FX chain", Section::Kind::Chain);
         add ("filter", "Filter", Section::Kind::Params);
         add ("drive", "Drive / crush", Section::Kind::Params);
+        add ("fx", "Stutter / tape / tunnel", Section::Kind::Params);
         add ("delay", "Delay", Section::Kind::Params);
         add ("reverb", "Reverb", Section::Kind::Params);
         for (int i = 0; i < kNumPlayheads; ++i)

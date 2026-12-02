@@ -21,6 +21,14 @@ struct GrainStart
     float amp = 1.0f;       // voice gain
     float spread = 0.0f;    // -1..1 position in the voice stereo spread
     float panOffset = 0.0f; // extra pan from the point's sideways displacement (Warp Pan)
+    int slot = 0;           // sample pool slot (for solo / mute gain)
+};
+
+/** Gain ramps for one chunk, per sample slot: from start[slot] to end[slot]. Used for solo / mute. */
+struct SlotGains
+{
+    float start[kNumSamples];
+    float end[kNumSamples];
 };
 
 class Voice
@@ -68,12 +76,16 @@ public:
     const SampleData* currentSample() const { return taps[(size_t) cur].active ? taps[(size_t) cur].g.sample : nullptr; }
     double position() const { return taps[(size_t) cur].active ? taps[(size_t) cur].pos : -1.0; }
 
-    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul)
+    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul, const SlotGains& sg)
     {
         for (int i = 0; i < (int) taps.size(); ++i)
         {
             Tap& t = taps[(size_t) i];
             if (! t.active) continue;
+
+            const int sl = juce::jlimit (0, kNumSamples - 1, t.g.slot);
+            float mg = sg.start[sl];
+            const float mgStep = (sg.end[sl] - sg.start[sl]) / (float) juce::jmax (1, n);
 
             const auto* sd = t.g.sample;
             const int len = sd->length();
@@ -86,8 +98,9 @@ public:
 
             for (int s = 0; s < n && t.active; ++s)
             {
-                L[s] += read (*sd, 0, t.pos, len) * t.gain * gL;
-                R[s] += read (*sd, 1, t.pos, len) * t.gain * gR;
+                L[s] += read (*sd, 0, t.pos, len) * t.gain * gL * mg;
+                R[s] += read (*sd, 1, t.pos, len) * t.gain * gR * mg;
+                mg += mgStep;
 
                 t.pos += inc;
                 while (t.pos >= len) t.pos -= len;
@@ -166,11 +179,11 @@ public:
     bool isActive() const { for (auto& v : voices) if (v.isActive()) return true; return false; }
     const Voice& voice (int v) const { return voices[(size_t) v]; }
 
-    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul)
+    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul, const SlotGains& sg)
     {
         for (auto& v : voices)
             if (v.isActive())
-                v.render (L, R, n, level, pan, width, rateMul);
+                v.render (L, R, n, level, pan, width, rateMul, sg);
     }
 
 private:

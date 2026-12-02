@@ -28,13 +28,13 @@ class BreakEngine
 {
 public:
     void prepare (double sampleRate, int maxBlock, juce::AudioProcessorValueTreeState& apvts,
-                  VisualState& vis, const SlotBeats& slotBeats);
+                  VisualState& vis, const SlotBeats& slotBeats, std::atomic<int>& auditionRequest);
     void process (juce::AudioBuffer<float>& out, const juce::MidiBuffer& midi, SampleSet* set, const HostTime& host);
 
 private:
     static constexpr int kChunk = 32;
 
-    struct PhIdx { int x, y, orbit, orbitRate, catchR, density, jump, grain, pitch, reverse, level, pan, voices, spray, width; };
+    struct PhIdx { int x, y, orbit, orbitRate, catchR, density, jump, grain, pitch, reverse, level, pan, voices, spray, width, z, zWeight; };
 
     float p (int destIdx) const { return matrix.get (destIdx); }
 
@@ -49,6 +49,8 @@ private:
     double syncRate (const SampleSet& set, const SampleData& sd) const;
     int slotOf (const SampleSet& set, const SampleData* sd) const;
     void publish (SampleSet* set);
+    void updateSoloMute (const SampleSet* set, int len);
+    FxChain::Settings fxSettings() const;
 
     double sr = 44100.0;
     VisualState* vis = nullptr;
@@ -56,11 +58,9 @@ private:
     ModMatrix matrix;
     std::array<Lfo, kNumLfos> lfos;
     std::array<Playhead, kNumPlayheads> heads;
-    Tunnel tunnel;
-    SvFilter filter;
-    DriveCrush driveCrush;
-    SyncDelay delay;
-    SpaceReverb reverb;
+    FxChain fx;
+    Voice audition;
+    std::atomic<int>* auditionRequest = nullptr;
     juce::Random rng;
 
     // Cached destination indices
@@ -75,6 +75,18 @@ private:
     int iFilterCutoff = 0, iFilterRes = 0, iDrive = 0, iDriveTone = 0, iCrushBits = 0, iCrushRate = 0;
     int iDelayMix = 0, iDelayFb = 0, iDelayTone = 0, iDelayWidth = 0;
     int iReverbMix = 0, iReverbSize = 0, iReverbDamp = 0, iReverbWidth = 0;
+    int iFxAlgo = 0, iFilterDrive = 0, iFilterMix = 0, iFilterSpread = 0, iDriveBias = 0, iDriveMix = 0, iDriveOut = 0, iCrushMix = 0;
+    int iTunnelDamp = 0, iTunnelSpread = 0, iTapeLength = 0, iDelayLowCut = 0, iDelayWobble = 0, iDelayDuck = 0;
+    int iReverbPredelay = 0, iReverbLowCut = 0, iReverbFreeze = 0;
+    juce::AudioParameterChoice* driveType = nullptr;
+    std::array<juce::AudioParameterBool*, kNumPlayheads> phMute {}, phSolo {};
+    std::array<juce::AudioParameterBool*, kNumSamples> smpMute {}, smpSolo {};
+    std::array<bool, kNumSamples> slotAudible {};
+    std::array<bool, kNumPlayheads> headAudible {};
+    std::array<float, kNumSamples> slotGain {};
+    std::array<float, kNumPlayheads> headGain {};
+    std::array<SlotGains, kNumPlayheads> chunkGains {};
+    double tapeStartInBar = 99.0;
     juce::AudioParameterChoice* filterType = nullptr;
     juce::AudioParameterChoice* delayTime = nullptr;
     std::array<juce::AudioParameterChoice*, kNumLfos> lfoShSrc {}, lfoShProbe {};
@@ -102,7 +114,7 @@ private:
     bool wasRunning = false;
 
     // Probes: the nearest points inside the catch radius, nearest first
-    std::array<float, kNumPlayheads> probeX {}, probeY {}, probeR {}, orbitPhase {}, candAge {};
+    std::array<float, kNumPlayheads> probeX {}, probeY {}, probeZ {}, probeR {}, orbitPhase {}, candAge {};
     std::array<std::array<int, kMaxVoices>, kNumPlayheads> cands {};
     std::array<int, kNumPlayheads> candCount {};
 

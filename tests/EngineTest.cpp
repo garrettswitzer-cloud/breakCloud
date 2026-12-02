@@ -154,6 +154,46 @@ int main (int argc, char** argv)
     writeWav (outFile, out, sr);
     std::printf ("wrote %s\n", outFile.getFullPathName().toRawUTF8());
 
+    //--------------------------------------------------------------------------
+    // v0.4 checks: sample mute, every FX routing, audition
+    auto setBool = [&] (const juce::String& id, bool v) { proc->apvts.getParameter (id)->setValueNotifyingHost (v ? 1.0f : 0.0f); };
+    int s2AfterMute = 0;
+    setBool ("smp2_mute", true);
+    for (int b = 0; b < 400; ++b)
+    {
+        buf.clear(); proc->processBlock (buf, midi);
+        if (b < 300) continue;   // let old voices finish
+        for (int k = 0; k < bc::kNumPlayheads * bc::kMaxVoices; ++k)
+            if (proc->vis.heads[(size_t) k].load() >= 0.0f && proc->vis.headSlot[(size_t) k].load() == 1) ++s2AfterMute;
+    }
+    setBool ("smp2_mute", false);
+
+    bool algosFinite = true; float algoPeak = 0.0f; int algosSeen = 0;
+    set ("tunnel", 0.4f); set ("reverbFreeze", 0.0f);
+    for (int algo = 0; algo < bc::kNumFxAlgos; ++algo)
+    {
+        set ("fxAlgo", (float) algo);
+        bool seen = false;
+        for (int b = 0; b < 60; ++b)
+        {
+            buf.clear(); proc->processBlock (buf, midi);
+            for (int c = 0; c < 2; ++c)
+                for (int i = 0; i < block; ++i) algosFinite = algosFinite && std::isfinite (buf.getSample (c, i));
+            algoPeak = std::max (algoPeak, buf.getMagnitude (0, block));
+            seen = seen || proc->vis.fxAlgo.load() == algo;
+        }
+        if (seen) ++algosSeen;
+    }
+
+    proc->auditionPoint (10);
+    buf.clear(); proc->processBlock (buf, midi);
+    const int auditioned = proc->vis.auditionPt.load();
+
+    std::printf ("S2 voices after mute=%d  FX algos reached=%d/%d finite=%d peak=%.3f  audition point=%d\n",
+                 s2AfterMute, algosSeen, bc::kNumFxAlgos, (int) algosFinite, algoPeak, auditioned);
+    const bool ok4 = s2AfterMute == 0 && algosSeen == bc::kNumFxAlgos && algosFinite && algoPeak < 4.0f && auditioned == 10;
+    set ("fxAlgo", 0.0f);
+
     // UI snapshot (needs a display; under CI use xvfb-run)
     proc->apvts.state.setProperty ("uiOpen", juce::SystemStats::getEnvironmentVariable ("BC_OPEN", "samples,global,ph1"), nullptr);
     if (auto* ed = proc->createEditor())
@@ -173,7 +213,7 @@ int main (int argc, char** argv)
         std::printf ("wrote %s\n", png.getFullPathName().toRawUTF8());
     }
 
-    const bool ok = finite && rms > 0.005 && maxColl > 0.0f && maxMove > 0.001f
+    const bool ok = ok4 && finite && rms > 0.005 && maxColl > 0.0f && maxMove > 0.001f
                     && maxVoicesSeen > 1 && maxModDelta > 0.05f && (loaded < 2 || slot2Played)
                     && playPtSeen > totalBlocks / 2 && lfo4Values.size() > 4 && fxPeak > 0.01f && fxPeak < 4.0f;
     std::printf (ok ? "PASS\n" : "FAIL\n");

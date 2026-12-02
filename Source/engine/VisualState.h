@@ -12,7 +12,7 @@ namespace bc
 struct VisualState
 {
     static constexpr int pointFields = 5;  // x, y, z, glow, sample slot
-    static constexpr int probeFields = 6;  // x, y, catch radius, level, nearest candidate (-1 = none), candidate count
+    static constexpr int probeFields = 7;  // x, y, catch radius, level, nearest candidate (-1 = none), candidate count, z
 
     VisualState()
     {
@@ -23,6 +23,8 @@ struct VisualState
         for (auto& a : playPt)    a.store (-1);
         for (auto& a : sources)   a.store (0.0f);
         for (auto& a : modNorm)   a.store (-1.0f);
+        for (auto& a : slotAudible) a.store (1);
+        for (auto& a : headAudible) a.store (1);
     }
 
     std::array<std::atomic<float>, kMaxCloud * pointFields> pts;
@@ -42,5 +44,9 @@ struct VisualState
 
     std::atomic<float> attractX { 0.5f }, attractY { 0.5f }, attract { 0.0f };
     std::atomic<double> beat { 0.0 };
+    std::array<std::atomic<int>, kNumSamples> slotAudible;     // 1 = heard (solo / mute), 0 = silent
+    std::array<std::atomic<int>, kNumPlayheads> headAudible;
+    std::atomic<int> fxAlgo { 0 };                             // routing in use now
+    std::atomic<int> auditionPt { -1 };                        // point being auditioned
 };
 } // namespace bc

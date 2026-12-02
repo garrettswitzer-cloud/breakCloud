@@ -22,21 +22,23 @@ public:
         delay = (float) (sr / 220.0);
     }
 
-    void process (float* L, float* R, int n, float amount, float freq, float fb)
+    void process (float* L, float* R, int n, float amount, float freq, float fb, float damp = 0.4f, float spread = 0.2f)
     {
         if (amount < 1.0e-4f) { wasOn = false; return; }
         if (! wasOn) { for (auto& b : buf) std::fill (b.begin(), b.end(), 0.0f); wasOn = true; }
 
         const float target = juce::jlimit (2.0f, (float) size - 4.0f, (float) (sr / freq));
         float* io[2] = { L, R };
+        const float lpCoef = 0.05f + 0.6f * (1.0f - juce::jlimit (0.0f, 1.0f, damp));
+        const float rMul = std::pow (2.0f, -juce::jlimit (0.0f, 1.0f, spread) / 12.0f);   // up to one semitone higher
         for (int s = 0; s < n; ++s)
         {
             delay += (target - delay) * 0.002f;
             for (int c = 0; c < 2; ++c)
             {
                 const float x = io[c][s];
-                const float d = readFrac (c, c == 0 ? delay : delay * 1.013f);
-                lp[c] += (d - lp[c]) * 0.35f;
+                const float d = readFrac (c, c == 0 ? delay : delay * rMul);
+                lp[c] += (d - lp[c]) * lpCoef;
                 const float y = x + fb * lp[c];
                 buf[(size_t) c][(size_t) w] = std::tanh (y);
                 io[c][s] = x * (1.0f - amount) + y * amount * (1.0f - 0.5f * fb);

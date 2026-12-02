@@ -24,7 +24,7 @@ bool BreakCloudProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
 
 void BreakCloudProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    engine.prepare (sampleRate, samplesPerBlock, apvts, vis, slotBeats);
+    engine.prepare (sampleRate, samplesPerBlock, apvts, vis, slotBeats, auditionRequest);
 }
 
 void BreakCloudProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -133,6 +133,15 @@ void BreakCloudProcessor::rebuildSet()
     set->slots = slotData;
     set->buildCloud();
 
+    for (int i = 0; i < bc::kNumSamples; ++i)
+    {
+        auto& info = slotInfo[(size_t) i];
+        const auto* sd = set->get (i);
+        info.cloudPoints = (int) set->bySample[(size_t) i].size();
+        info.seconds = sd != nullptr ? sd->length() / sd->sampleRate : 0.0;
+        info.msPerPoint = info.cloudPoints > 0 ? info.seconds * 1000.0 / info.cloudPoints : 0.0;
+    }
+
     // Hand over to the audio thread. Keep the old set alive for a while:
     // the audio thread may still read it during the current block.
     current.store (set.get(), std::memory_order_release);
@@ -159,6 +168,20 @@ void BreakCloudProcessor::timerCallback()
     graveyard.erase (std::remove_if (graveyard.begin(), graveyard.end(),
                                      [now] (const Retired& r) { return now - r.time > 2000; }),
                      graveyard.end());
+}
+
+//==============================================================================
+bool BreakCloudProcessor::getPointInfo (int index, PointInfo& out) const
+{
+    // Only immutable fields are read; the audio thread changes positions, not these.
+    if (owned == nullptr || index < 0 || index >= (int) owned->points.size()) return false;
+    const auto& pt = owned->points[(size_t) index];
+    const auto* sd = owned->get (pt.sample);
+    out.slot = pt.sample;
+    out.slice = pt.slice;
+    out.startSec = sd != nullptr ? pt.start / sd->sampleRate : 0.0;
+    out.hx = pt.hx; out.hy = pt.hy; out.hz = pt.hz;
+    return true;
 }
 
 //==============================================================================

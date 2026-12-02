@@ -14,11 +14,15 @@ class CloudView : public juce::Component, private juce::Timer
 public:
     explicit CloudView (BreakCloudProcessor& p) : proc (p)
     {
-        tagHelp (*this, "Cloud",
-                 "Each dot is a grain: left-right = time, bottom-top = brightness, depth = loudness. "
-                 "Coloured circles are the probes; a small ring marks the point each voice is playing now. Drag a cross to move a probe, drag the white ring to move the attractor, "
-                 "drag empty space to rotate. Drop audio files here to add samples.");
+        tagHelp (*this, "Cloud", defaultHelp());
         startTimerHz (60);
+    }
+
+    static juce::String defaultHelp()
+    {
+        return "Each dot is one grain (a place in a sample): left-right = time, bottom-top = brightness, depth = loudness. "
+               "Hover a dot to see it, click it to hear it. Rings mark what plays now. Drag a cross to move a probe "
+               "(shift-drag = depth), drag the white ring to move the attractor, drag empty space to rotate.";
     }
 
     void paint (juce::Graphics& g) override
@@ -49,7 +53,8 @@ public:
             const auto s = project (x, y, z, &depth);
             const float size = (1.0f + 2.2f * z + 3.5f * glow) * depth;
             const auto base = multi ? col::sample (smp) : col::white;
-            g.setColour (base.withAlpha (juce::jlimit (0.08f, 1.0f, 0.15f + 0.7f * z + glow))
+            const float heard = vis.slotAudible[(size_t) juce::jlimit (0, kNumSamples - 1, smp)].load() != 0 ? 1.0f : 0.25f;
+            g.setColour (base.withAlpha (juce::jlimit (0.04f, 1.0f, (0.15f + 0.7f * z + glow) * heard))
                              .interpolatedWith (col::head (0), juce::jlimit (0.0f, 1.0f, glow * 0.8f)));
             g.fillRect (s.x - size * 0.5f, s.y - size * 0.5f, size, size);
         }
@@ -81,6 +86,7 @@ public:
             if (level < 0.001f) continue;
             const float px = vis.probes[base + 0].load(), py = vis.probes[base + 1].load();
             const float pr = vis.probes[base + 2].load();
+            const float pz = vis.probes[base + 6].load();
             const int cand = (int) vis.probes[base + 4].load();
             const int held = (int) vis.probes[base + 5].load();
             const auto colour = col::head (i);
@@ -88,16 +94,16 @@ public:
             const float bx = rawParam (phId (i, "x")), by = rawParam (phId (i, "y"));
             const float orbit = rawParam (phId (i, "orbit"));
             g.setColour (colour.withAlpha (0.18f));
-            g.strokePath (circlePath (bx, by, orbit), juce::PathStrokeType (1.0f));
+            g.strokePath (circlePath (bx, by, orbit, pz), juce::PathStrokeType (1.0f));
 
-            const auto bh = project (bx, by, 0.5f);
+            const auto bh = project (bx, by, pz);
             g.setColour (colour.withAlpha (0.8f));
             g.fillRect (bh.x - 5.0f, bh.y - 0.5f, 10.0f, 1.0f);
             g.fillRect (bh.x - 0.5f, bh.y - 5.0f, 1.0f, 10.0f);
 
             g.setColour (colour.withAlpha (0.35f + 0.5f * level));
-            g.strokePath (circlePath (px, py, pr), juce::PathStrokeType (1.2f));
-            const auto pc = project (px, py, 0.5f);
+            g.strokePath (circlePath (px, py, pr, pz), juce::PathStrokeType (1.2f));
+            const auto pc = project (px, py, pz);
             g.fillEllipse (pc.x - 2.5f, pc.y - 2.5f, 5.0f, 5.0f);
 
             if (cand >= 0 && cand < np)
@@ -147,9 +153,18 @@ public:
             }
         }
 
+        for (int pi : { vis.auditionPt.load(), hoverPt })
+        {
+            if (pi < 0 || pi >= np) continue;
+            const auto sp = project (vis.pts[(size_t) (pi * F)].load(), vis.pts[(size_t) (pi * F + 1)].load(),
+                                     vis.pts[(size_t) (pi * F + 2)].load());
+            g.setColour (col::white);
+            g.drawEllipse (sp.x - 7.0f, sp.y - 7.0f, 14.0f, 14.0f, 1.0f);
+        }
+
         g.setColour (col::dim);
         g.setFont (mono (10.0f));
-        g.drawText ("x time   y bright   z loud      rings = sounding now", getLocalBounds().reduced (8, 6),
+        g.drawText ("x time   y bright   z loud      rings = sounding now      click a dot to hear it", getLocalBounds().reduced (8, 6),
                     juce::Justification::bottomLeft);
     }
 
@@ -159,12 +174,23 @@ public:
         startPos = e.position;
         startYaw = yaw; startPitch = pitch;
 
-        auto tryHandle = [&] (float hx, float hy, const juce::String& idX, const juce::String& idY)
+        auto tryHandle = [&] (float hx, float hy, float hz, const juce::String& idX, const juce::String& idY, const juce::String& idZ)
         {
-            if (project (hx, hy, 0.5f).getDistanceFrom (e.position) < 12.0f)
+            if (project (hx, hy, hz).getDistanceFrom (e.position) < 12.0f)
             {
-                dragParamX = proc.apvts.getParameter (idX);
-                dragParamY = proc.apvts.getParameter (idY);
+                if (e.mods.isShiftDown() && idZ.isNotEmpty())
+                {
+                    // Shift-drag: up/down moves the probe in depth (Z)
+                    dragParamX = proc.apvts.getParameter (idZ);
+                    dragParamY = nullptr;
+                    dragZ = true;
+                }
+                else
+                {
+                    dragParamX = proc.apvts.getParameter (idX);
+                    dragParamY = proc.apvts.getParameter (idY);
+                    dragZ = false;
+                }
                 return true;
             }
             return false;
@@ -172,24 +198,32 @@ public:
 
         for (int i = 0; i < kNumPlayheads && dragParamX == nullptr; ++i)
             if (rawParam (phId (i, "level")) > 0.001f)
-                tryHandle (rawParam (phId (i, "x")), rawParam (phId (i, "y")), phId (i, "x"), phId (i, "y"));
+                tryHandle (rawParam (phId (i, "x")), rawParam (phId (i, "y")), rawParam (phId (i, "z")),
+                           phId (i, "x"), phId (i, "y"), phId (i, "z"));
 
         if (dragParamX == nullptr)
-            tryHandle (rawParam ("attractX"), rawParam ("attractY"), "attractX", "attractY");
+            tryHandle (rawParam ("attractX"), rawParam ("attractY"), 0.5f, "attractX", "attractY", {});
 
         if (dragParamX != nullptr)
         {
             startX = dragParamX->getValue();
-            startY = dragParamY->getValue();
             dragParamX->beginChangeGesture();
-            dragParamY->beginChangeGesture();
+            if (dragParamY != nullptr)
+            {
+                startY = dragParamY->getValue();
+                dragParamY->beginChangeGesture();
+            }
         }
     }
 
     void mouseDrag (const juce::MouseEvent& e) override
     {
         const auto d = e.position - startPos;
-        if (dragParamX != nullptr)
+        if (dragParamX != nullptr && dragZ)
+        {
+            dragParamX->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, startX - d.y / (getHeight() * 0.62f)));
+        }
+        else if (dragParamX != nullptr)
         {
             dragParamX->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, startX + d.x / (getWidth() * 0.62f)));
             dragParamY->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, startY - d.y / (getHeight() * 0.62f)));
@@ -201,15 +235,54 @@ public:
         }
     }
 
-    void mouseUp (const juce::MouseEvent&) override
+    void mouseUp (const juce::MouseEvent& e) override
     {
         if (dragParamX != nullptr)
         {
             dragParamX->endChangeGesture();
-            dragParamY->endChangeGesture();
+            if (dragParamY != nullptr) dragParamY->endChangeGesture();
+        }
+        else if (e.mouseWasClicked())
+        {
+            // A click (no drag) on a point plays it
+            const int pt = pointNear (e.position);
+            if (pt >= 0) proc.auditionPoint (pt);
         }
         dragParamX = dragParamY = nullptr;
+        dragZ = false;
     }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        // Runs before the editor's hover listener, so the info bar shows the point under the mouse
+        hoverPt = pointNear (e.position);
+        BreakCloudProcessor::PointInfo info;
+        if (hoverPt >= 0 && proc.getPointInfo (hoverPt, info))
+        {
+            constexpr int F = VisualState::pointFields;
+            const float x = proc.vis.pts[(size_t) (hoverPt * F)].load(), y = proc.vis.pts[(size_t) (hoverPt * F + 1)].load();
+            const float z = proc.vis.pts[(size_t) (hoverPt * F + 2)].load();
+            const float spread = rawParam ("spread");
+            const float dy = y - (0.5f + (info.hy - 0.5f) * spread), dx = x - (0.5f + (info.hx - 0.5f) * spread), dz = z - info.hz;
+            const float semis = rawParam ("warpPitch") * dy * 48.0f;
+            const auto& slot = proc.slotInfo[(size_t) juce::jlimit (0, kNumSamples - 1, info.slot)];
+
+            getProperties().set ("helpTitle", "Point " + juce::String (hoverPt) + "   S" + juce::String (info.slot + 1) + " " + slot.name
+                                              + "   at " + juce::String (info.startSec, 3) + " s   slice " + juce::String (info.slice + 1));
+            getProperties().set ("help", "Home: time " + juce::String (info.hx, 2) + ", bright " + juce::String (info.hy, 2)
+                                         + ", loud " + juce::String (info.hz, 2) + ".   Moved: " + signedStr (dy) + " up, "
+                                         + signedStr (dx) + " right, " + signedStr (dz) + " front   =>  pitch "
+                                         + signedStr (semis, 1) + " st.   Grain length about " + juce::String (slot.msPerPoint, 1)
+                                         + " ms.   Click to hear it.");
+        }
+        else
+        {
+            getProperties().set ("helpTitle", "Cloud");
+            getProperties().set ("help", defaultHelp());
+        }
+    }
+
+    void mouseExit (const juce::MouseEvent&) override { hoverPt = -1; }
 
     void mouseDoubleClick (const juce::MouseEvent&) override { yaw = 0.35f; pitch = 0.25f; }
 
@@ -224,6 +297,28 @@ private:
     {
         auto* p = proc.apvts.getRawParameterValue (id);
         return p != nullptr ? p->load() : 0.0f;
+    }
+
+    static juce::String signedStr (float v, int decimals = 2)
+    {
+        return (v >= 0 ? "+" : "") + juce::String (v, decimals);
+    }
+
+    /** Nearest point to a screen position, within 7 px (or -1). */
+    int pointNear (juce::Point<float> pos) const
+    {
+        constexpr int F = VisualState::pointFields;
+        const int np = proc.vis.numPoints.load();
+        int best = -1;
+        float bestD = 49.0f;
+        for (int j = 0; j < np; ++j)
+        {
+            const auto s = project (proc.vis.pts[(size_t) (j * F)].load(), proc.vis.pts[(size_t) (j * F + 1)].load(),
+                                    proc.vis.pts[(size_t) (j * F + 2)].load());
+            const float d = s.getDistanceSquaredFrom (pos);
+            if (d < bestD) { bestD = d; best = j; }
+        }
+        return best;
     }
 
     juce::Point<float> project (float x, float y, float z, float* depth = nullptr) const
@@ -244,13 +339,13 @@ private:
                  getHeight() * 0.48f - y2 * getHeight() * 0.62f * persp };
     }
 
-    juce::Path circlePath (float cx, float cy, float r) const
+    juce::Path circlePath (float cx, float cy, float r, float cz = 0.5f) const
     {
         juce::Path p;
         for (int k = 0; k <= 40; ++k)
         {
             const float a = juce::MathConstants<float>::twoPi * (float) k / 40.0f;
-            const auto s = project (cx + r * std::cos (a), cy + r * std::sin (a), 0.5f);
+            const auto s = project (cx + r * std::cos (a), cy + r * std::sin (a), cz);
             if (k == 0) p.startNewSubPath (s); else p.lineTo (s);
         }
         return p;
@@ -280,6 +375,8 @@ private:
     juce::Point<float> startPos;
     juce::RangedAudioParameter* dragParamX = nullptr;
     juce::RangedAudioParameter* dragParamY = nullptr;
+    bool dragZ = false;
+    int hoverPt = -1;
 };
 
 //==============================================================================
@@ -293,6 +390,13 @@ public:
                  "One lane per sample. Ticks at the bottom are the detected slices. "
                  "Coloured lines are the playing grains, in the colour of their playhead.");
         startTimerHz (30);
+    }
+
+    static juce::String defaultHelp()
+    {
+        return "Each dot is one grain (a place in a sample): left-right = time, bottom-top = brightness, depth = loudness. "
+               "Hover a dot to see it, click it to hear it. Rings mark what plays now. Drag a cross to move a probe "
+               "(shift-drag = depth), drag the white ring to move the attractor, drag empty space to rotate.";
     }
 
     void paint (juce::Graphics& g) override
@@ -316,7 +420,8 @@ public:
             const float top = 2.0f + laneH * (float) lane;
             const float mid = top + laneH * 0.5f;
 
-            g.setColour (col::sample (s).withAlpha (0.35f));
+            const bool heard = proc.vis.slotAudible[(size_t) s].load() != 0;
+            g.setColour (col::sample (s).withAlpha (heard ? 0.35f : 0.1f));
             for (size_t i = 0; i < info.peaks.size(); ++i)
             {
                 const float x = w * (float) i / (float) info.peaks.size();

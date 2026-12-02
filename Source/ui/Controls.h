@@ -129,7 +129,10 @@ public:
 
         attachment = std::make_unique<APVTS::SliderAttachment> (p.apvts, id, slider);
         if (auto* prm = p.apvts.getParameter (id))
+        {
+            slider.param = prm;
             slider.setDoubleClickReturnValue (true, prm->convertFrom0to1 (prm->getDefaultValue()));
+        }
 
         tagParam (*this, id);
         tagParam (slider, id);
@@ -150,6 +153,25 @@ private:
     ModSlider slider;
     juce::Label label;
     std::unique_ptr<APVTS::SliderAttachment> attachment;
+};
+
+//==============================================================================
+/** Small M / S toggle button attached to a bool parameter. */
+class ToggleChip : public juce::TextButton
+{
+public:
+    ToggleChip (BreakCloudProcessor& p, const juce::String& id, const juce::String& caption, juce::Colour onColour)
+        : juce::TextButton (caption)
+    {
+        setClickingTogglesState (true);
+        setColour (juce::TextButton::buttonOnColourId, onColour);
+        setColour (juce::TextButton::textColourOnId, juce::Colour (0xff0a0a0b));
+        attachment = std::make_unique<APVTS::ButtonAttachment> (p.apvts, id, *this);
+        tagParam (*this, id);
+    }
+
+private:
+    std::unique_ptr<APVTS::ButtonAttachment> attachment;
 };
 
 //==============================================================================

@@ -23,7 +23,8 @@ constexpr int kNumSamples   = 8;    // sample pool slots
 constexpr int kMaxVoices    = 8;    // grain voices per playhead
 constexpr int kMaxPoints    = 1024; // points per analysed sample
 constexpr int kMaxCloud     = 2048; // points in the combined cloud
-constexpr int kMaxDests     = 128;
+constexpr int kMaxDests     = 160;
+constexpr int kNumFxAlgos   = 8;
 
 //==============================================================================
 // Modulation sources
@@ -235,6 +236,48 @@ inline std::vector<FloatSpec> floatSpecs()
     add ("reverbDamp", "Reverb Damp", 0.0f, 1.0f, 0.5f, {}, -1, "High-frequency damping. High = darker tail.");
     add ("reverbWidth", "Reverb Width", 0.0f, 1.0f, 1.0f, {}, -1, "Stereo width of the reverb.");
 
+    // ---- Added in v0.4 (keep at the end) ----
+    group = "chain";
+    add ("fxAlgo", "FX Algo", 0.0f, (float) (kNumFxAlgos - 1), 0.0f, {}, -1,
+         "Effect order (algorithm). Each value is a different routing of Filter, Drive, Tunnel, Delay and Reverb, "
+         "in series or in parallel. You can modulate it: the chain switches with a short fade.", 1.0f);
+
+    group = "filter";
+    add ("filterDrive", "Filter Drive", 0.0f, 1.0f, 0.0f, {}, -1, "Saturation before the filter. Adds grit to resonant sweeps.");
+    add ("filterMix", "Filter Mix", 0.0f, 1.0f, 1.0f, {}, -1, "Blend of filtered and dry signal.");
+    add ("filterSpread", "Filter Spread", -1.0f, 1.0f, 0.0f, "oct", -1, "Stereo cutoff offset. Left goes down and right goes up (or the reverse), up to one octave.");
+
+    group = "drive";
+    add ("driveBias", "Drive Bias", -1.0f, 1.0f, 0.0f, {}, -1, "Asymmetry. Adds even harmonics, like a tube.");
+    add ("driveMix", "Drive Mix", 0.0f, 1.0f, 1.0f, {}, -1, "Blend of driven and dry signal (parallel drive).");
+    add ("driveOut", "Drive Out", -18.0f, 6.0f, 0.0f, "dB", -1, "Level after the drive.");
+    add ("crushMix", "Crush Mix", 0.0f, 1.0f, 1.0f, {}, -1, "Blend of crushed and clean signal.");
+
+    group = "fx";
+    add ("tunnelDamp", "Tunnel Damp", 0.0f, 1.0f, 0.4f, {}, -1, "Darkens the tunnel feedback. High = softer, warmer ring.");
+    add ("tunnelSpread", "Tunnel Spread", 0.0f, 1.0f, 0.2f, {}, -1, "Detunes the right side of the tunnel, up to one semitone. Gives width.");
+    add ("tapeLength", "Tape Length", 0.25f, 4.0f, 1.0f, "beats", -1, "How long a tape stop takes to stop, in beats. It starts that long before the end of the bar.");
+
+    group = "delay";
+    add ("delayLowCut", "Delay Low Cut", 20.0f, 1000.0f, 120.0f, "Hz", 150.0f, "Removes low end from the repeats, so they do not muddy the kick.");
+    add ("delayWobble", "Delay Wobble", 0.0f, 1.0f, 0.0f, {}, -1, "Tape-style pitch wobble on the repeats.");
+    add ("delayDuck", "Delay Duck", 0.0f, 1.0f, 0.0f, {}, -1, "Lowers the repeats while the dry signal plays, so the break stays clear.");
+
+    group = "reverb";
+    add ("reverbPredelay", "Reverb Predelay", 0.0f, 200.0f, 10.0f, "ms", -1, "Gap before the reverb starts. Keeps the hits clear.");
+    add ("reverbLowCut", "Reverb Low Cut", 20.0f, 1000.0f, 200.0f, "Hz", 200.0f, "Removes low end from the reverb input.");
+    add ("reverbFreeze", "Reverb Freeze", 0.0f, 1.0f, 0.0f, {}, -1, "Above 0.5 the reverb holds its tail forever. Modulate it for drones.");
+
+    for (int i = 0; i < kNumPlayheads; ++i)
+    {
+        group = "ph" + juce::String (i + 1);
+        const juce::String n = "PH" + juce::String (i + 1) + " ";
+        add (phId (i, "z"), n + "Probe Z", 0.0f, 1.0f, 0.6f, {}, -1,
+             "Depth of the probe: back = quiet grains, front = loud grains. Z Weight sets how much depth counts. Shift-drag a probe cross to move it in depth.");
+        add (phId (i, "zWeight"), n + "Z Weight", 0.0f, 1.0f, 0.5f, {}, -1,
+             "How much depth counts when the probe catches. 0 = ignore depth (catch all loudness levels). 1 = full 3D distance.");
+    }
+
     return s;
 }
 
@@ -264,6 +307,13 @@ inline double lfoSyncBeats (int i)        { static const double b[] = { 0, 16, 4
 inline juce::StringArray quantizeNames()  { return { "1/4", "1/8", "1/16", "1/32" }; }
 inline double quantizeBeats (int i)       { static const double b[] = { 1, 0.5, 0.25, 0.125 }; return b[juce::jlimit (0, 3, i)]; }
 inline juce::StringArray runModeNames()   { return { "Free", "Transport", "Gate" }; }
+inline juce::StringArray fxAlgoNames()
+{
+    return { "1 F>D>T>Y>R", "2 D>F>T>Y>R", "3 Y>R>F>D>T", "4 F>D>Y>R>T",
+             "5 R>Y>T>D>F", "6 F>D>T | Y>R", "7 dry | F>D | T>Y>R", "8 F | D | T | Y | R" };
+}
+inline juce::StringArray driveTypeNames() { return { "Soft", "Hard", "Fold", "Tube" }; }
+
 inline juce::StringArray filterTypeNames() { return { "Off", "Low-pass", "Band-pass", "High-pass" }; }
 inline juce::StringArray delayTimeNames()  { return { "1/16", "1/8", "1/8 dot", "1/4", "1/4 dot", "1/2", "1 bar" }; }
 inline double delayTimeBeats (int i)       { static const double b[] = { 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0 }; return b[juce::jlimit (0, 6, i)]; }
@@ -299,6 +349,17 @@ inline const std::map<juce::String, ParamMeta>& paramMetaMap()
         r["quantize"] = { "global", "Grid for retriggers. Each tick, each playhead may jump, loop or keep playing." };
         r["runMode"]  = { "global", "Free = always runs. Transport = runs while the host plays. Gate = runs while you hold a note." };
         r["filterType"] = { "filter", "Filter type. Off = no filter." };
+        r["driveType"]  = { "drive", "Drive curve. Soft = smooth tanh. Hard = clipping. Fold = wave folding (metallic). Tube = asymmetric, warm." };
+        for (int i = 0; i < kNumPlayheads; ++i)
+        {
+            r[phId (i, "mute")] = { "ph" + juce::String (i + 1) + "_ms", "Mute this playhead. Its probe still moves and kicks points." };
+            r[phId (i, "solo")] = { "ph" + juce::String (i + 1) + "_ms", "Solo this playhead. When any playhead is soloed, only soloed playheads sound." };
+        }
+        for (int i = 0; i < kNumSamples; ++i)
+        {
+            r["smp" + juce::String (i + 1) + "_mute"] = { "samples_ms", "Mute this sample. Probes ignore its points and its grains are silent." };
+            r["smp" + juce::String (i + 1) + "_solo"] = { "samples_ms", "Solo this sample. When any sample is soloed, only soloed samples are caught and heard." };
+        }
         r["delayTime"]  = { "delay", "Delay time, synced to the tempo." };
         r["snap"]     = { "global", "Off = a jump plays the caught grain itself, so each point is its own sound. On = it plays from the start of that grain's slice (tighter, but many points share one sound)." };
 
@@ -341,8 +402,17 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     const auto& specs = floatSpecsCached();
 
     for (auto& f : specs)
-        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { f.id, 1 }, f.name, f.range, f.def,
-                                                           AudioParameterFloatAttributes().withLabel (f.unit)));
+    {
+        auto attrs = AudioParameterFloatAttributes().withLabel (f.unit);
+        if (f.id == "fxAlgo")
+            attrs = attrs.withStringFromValueFunction ([] (float v, int) { return fxAlgoNames()[juce::jlimit (0, kNumFxAlgos - 1, (int) std::lround (v))]; })
+                         .withValueFromStringFunction ([] (const String& t)
+                                                       {
+                                                           const int n = t.getIntValue();
+                                                           return (float) juce::jlimit (0, kNumFxAlgos - 1, n > 0 ? n - 1 : 0);
+                                                       });
+        layout.add (std::make_unique<AudioParameterFloat> (ParameterID { f.id, 1 }, f.name, f.range, f.def, attrs));
+    }
 
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "quantize", 1 }, "Quantize", quantizeNames(), 2));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "runMode", 1 }, "Run Mode", runModeNames(), 0));
@@ -360,6 +430,17 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     }
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "filterType", 1 }, "Filter Type", filterTypeNames(), 0));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "delayTime", 1 }, "Delay Time", delayTimeNames(), 2));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "driveType", 1 }, "Drive Type", driveTypeNames(), 0));
+    for (int i = 0; i < kNumPlayheads; ++i)
+    {
+        layout.add (std::make_unique<AudioParameterBool> (ParameterID { phId (i, "mute"), 1 }, "PH" + String (i + 1) + " Mute", false));
+        layout.add (std::make_unique<AudioParameterBool> (ParameterID { phId (i, "solo"), 1 }, "PH" + String (i + 1) + " Solo", false));
+    }
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        layout.add (std::make_unique<AudioParameterBool> (ParameterID { "smp" + String (i + 1) + "_mute", 1 }, "S" + String (i + 1) + " Mute", false));
+        layout.add (std::make_unique<AudioParameterBool> (ParameterID { "smp" + String (i + 1) + "_solo", 1 }, "S" + String (i + 1) + " Solo", false));
+    }
 
     for (int i = 0; i < kNumPlayheads; ++i)
         layout.add (std::make_unique<AudioParameterChoice> (ParameterID { phId (i, "source"), 1 },

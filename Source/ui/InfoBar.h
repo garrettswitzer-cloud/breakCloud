@@ -69,7 +69,7 @@ public:
                 g.setColour (col::dim);
                 g.setFont (mono (10.5f));
                 if (dynamic_cast<juce::AudioParameterFloat*> (prm) != nullptr)
-                    g.drawText ("range " + prm->getText (0.0f, 20) + " .. " + prm->getText (1.0f, 20) + "   double-click = default",
+                    g.drawText ("range " + prm->getText (0.0f, 20) + " .. " + prm->getText (1.0f, 20) + "   double-click = default   right-click = type a value",
                                 line1, juce::Justification::centredLeft);
 
                 juce::String l2 = meta.help;

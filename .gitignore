@@ -1,0 +1,9 @@
+build/
+build-*/
+out/
+.vs/
+.vscode/
+*.user
+CMakeUserPresets.json
+build-x64/
+build-x64-logs/

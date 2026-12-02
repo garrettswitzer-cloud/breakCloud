@@ -9,18 +9,26 @@ class Lfo
 public:
     enum Shape { Sine, Triangle, Saw, Square, SampleHold, Smooth };
 
-    void advance (double dt, double hz) { setPhase (phase + dt * hz); }
+    /** Free-running. Returns true when a new cycle starts. */
+    bool advance (double dt, double hz, bool randomHold = true) { return setPhase (phase + dt * hz, randomHold); }
 
-    /** Set an absolute phase (used for tempo sync). Detects wraps for S&H. */
-    void setPhase (double p)
+    /** Set an absolute phase (used for tempo sync). Returns true when a new cycle starts.
+        With randomHold, a new cycle holds a random value. Without it, the caller calls hold(). */
+    bool setPhase (double p, bool randomHold = true)
     {
         p -= std::floor (p);
-        if (p < phase)
-        {
-            prevHeld = held;
-            held = rng.nextFloat() * 2.0f - 1.0f;
-        }
+        const bool wrapped = p < phase;
+        if (wrapped && randomHold)
+            hold (rng.nextFloat() * 2.0f - 1.0f);
         phase = p;
+        return wrapped;
+    }
+
+    /** Replace the held value of this cycle (bipolar -1..1). Used for cloud-driven S&H. */
+    void hold (float v)
+    {
+        prevHeld = held;
+        held = juce::jlimit (-1.0f, 1.0f, v);
     }
 
     /** Bipolar output -1..1 */
@@ -44,6 +52,8 @@ public:
     }
 
     double phase = 0.0;
+
+    float heldValue() const { return held; }
 
 private:
     float held = 0.0f, prevHeld = 0.0f;

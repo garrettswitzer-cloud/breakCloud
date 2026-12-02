@@ -8,6 +8,7 @@
 #include "SampleData.h"
 #include "Playhead.h"
 #include "Tunnel.h"
+#include "Effects.h"
 #include "VisualState.h"
 
 namespace bc
@@ -21,34 +22,45 @@ struct HostTime
     double ppq = 0.0;
 };
 
+using SlotBeats = std::array<std::atomic<int>, kNumSamples>;
+
 class BreakEngine
 {
 public:
-    void prepare (double sampleRate, int maxBlock, juce::AudioProcessorValueTreeState& apvts, VisualState& vis);
-    void process (juce::AudioBuffer<float>& out, const juce::MidiBuffer& midi, SampleData* sample, const HostTime& host);
+    void prepare (double sampleRate, int maxBlock, juce::AudioProcessorValueTreeState& apvts,
+                  VisualState& vis, const SlotBeats& slotBeats);
+    void process (juce::AudioBuffer<float>& out, const juce::MidiBuffer& midi, SampleSet* set, const HostTime& host);
 
 private:
     static constexpr int kChunk = 32;
 
-    struct PhIdx { int x, y, orbit, orbitRate, catchR, density, jump, grain, pitch, reverse, level, pan; };
+    struct PhIdx { int x, y, orbit, orbitRate, catchR, density, jump, grain, pitch, reverse, level, pan, voices, spray, width; };
 
     float p (int destIdx) const { return matrix.get (destIdx); }
 
-    void handleMidi (const juce::MidiMessage& m, SampleData* sd);
-    void computeSources (double dt);
-    void stepPhysics (SampleData& sd, float dt);
-    void updateProbes (SampleData& sd, float dt);
-    void onTick (SampleData& sd, double tickBeat);
-    void triggerPlayhead (int i, SampleData& sd, double target, bool allowFx);
-    double syncRate (const SampleData& sd) const;
-    void publish (SampleData* sd);
+    void handleMidi (const juce::MidiMessage& m, SampleSet* set);
+    void computeSources (double dt, const SampleSet* set);
+    float cloudSample (int shSource, int probe, const SampleSet* set) const;
+    void stepPhysics (SampleSet& set, float dt);
+    void updateProbes (SampleSet& set, float dt);
+    void onTick (SampleSet& set, double tickBeat);
+    void triggerPlayhead (int i, SampleSet& set, const SampleData* sd, double target, bool fromSequence, bool allowFx);
+    const SampleData* sequenceSample (const SampleSet& set, int playhead) const;
+    double syncRate (const SampleSet& set, const SampleData& sd) const;
+    int slotOf (const SampleSet& set, const SampleData* sd) const;
+    void publish (SampleSet* set);
 
     double sr = 44100.0;
     VisualState* vis = nullptr;
+    const SlotBeats* slotBeats = nullptr;
     ModMatrix matrix;
     std::array<Lfo, kNumLfos> lfos;
     std::array<Playhead, kNumPlayheads> heads;
     Tunnel tunnel;
+    SvFilter filter;
+    DriveCrush driveCrush;
+    SyncDelay delay;
+    SpaceReverb reverb;
     juce::Random rng;
 
     // Cached destination indices
@@ -59,12 +71,19 @@ private:
     int iStutter = 0, iTape = 0, iTunnel = 0, iTunnelFreq = 0, iTunnelFb = 0;
     std::array<int, kNumMacros> iMacro {};
     std::array<int, kNumLfos> iLfoRate {};
+    int iWarpPitch = 0, iWarpPan = 0, iWarpLevel = 0;
+    int iFilterCutoff = 0, iFilterRes = 0, iDrive = 0, iDriveTone = 0, iCrushBits = 0, iCrushRate = 0;
+    int iDelayMix = 0, iDelayFb = 0, iDelayTone = 0, iDelayWidth = 0;
+    int iReverbMix = 0, iReverbSize = 0, iReverbDamp = 0, iReverbWidth = 0;
+    juce::AudioParameterChoice* filterType = nullptr;
+    juce::AudioParameterChoice* delayTime = nullptr;
+    std::array<juce::AudioParameterChoice*, kNumLfos> lfoShSrc {}, lfoShProbe {};
 
     juce::AudioParameterChoice* quantize = nullptr;
     juce::AudioParameterChoice* runMode = nullptr;
-    juce::AudioParameterInt* beats = nullptr;
     juce::AudioParameterBool* snap = nullptr;
     std::array<juce::AudioParameterChoice*, kNumLfos> lfoShape {}, lfoSync {};
+    std::array<juce::AudioParameterChoice*, kNumPlayheads> phSource {};
 
     float src[NumSources] {};
 
@@ -82,9 +101,10 @@ private:
     long long lastTick = LLONG_MIN;
     bool wasRunning = false;
 
-    // Probes
+    // Probes: the nearest points inside the catch radius, nearest first
     std::array<float, kNumPlayheads> probeX {}, probeY {}, probeR {}, orbitPhase {}, candAge {};
-    std::array<int, kNumPlayheads> candidate {};
+    std::array<std::array<int, kMaxVoices>, kNumPlayheads> cands {};
+    std::array<int, kNumPlayheads> candCount {};
 
     // Physics and analysis sources
     double physTime = 0.0;
@@ -97,6 +117,6 @@ private:
     bool tapeActive = false;
 
     juce::SmoothedValue<float> gainSmooth;
-    SampleData* lastSample = nullptr;
+    SampleSet* lastSet = nullptr;
 };
 } // namespace bc

@@ -34,31 +34,52 @@ public:
     void getStateInformation (juce::MemoryBlock& destData) override;
     void setStateInformation (const void* data, int sizeInBytes) override;
 
-    /** Message thread only. */
-    bool loadSample (const juce::File& file, bool guessBeats);
+    //==========================================================================
+    // Sample pool (message thread only)
+    /** Loads files into the free slots, in order. Returns how many loaded. */
+    int addSamples (const juce::Array<juce::File>& files);
+    /** Loads one file into one slot (replaces what is there). */
+    bool setSlotFile (int slot, const juce::File& file, bool guessBeats = true);
+    void clearSlot (int slot);
+    void setSlotBeats (int slot, int beats);
+    int numUsedSlots() const;
+
+    struct SlotInfo
+    {
+        juce::String name;
+        juce::File file;
+        std::vector<float> peaks;      // 0..1 per bin
+        std::vector<float> onsetsNorm; // 0..1
+        bool used() const { return name.isNotEmpty(); }
+    };
+    std::array<SlotInfo, bc::kNumSamples> slotInfo;
+    bc::SlotBeats slotBeats;
+    int sampleVersion = 0;
+
+    //==========================================================================
+    // Resets (message thread)
+    void resetGroup (const juce::String& group);   // e.g. "physics", "ph2", "matrix"
+    void resetAll();
 
     juce::AudioProcessorValueTreeState apvts;
     bc::VisualState vis;
 
-    // Message-thread copies for the UI
-    std::vector<float> peaks;        // 0..1 per bin
-    std::vector<float> onsetsNorm;   // 0..1
-    juce::String sampleName;
-    int sampleVersion = 0;
-
 private:
     void timerCallback() override;
+    void rebuildSet();
+    void resetParam (juce::RangedAudioParameter* p);
 
     bc::BreakEngine engine;
     juce::AudioFormatManager formats;
 
-    std::atomic<bc::SampleData*> current { nullptr };
-    std::unique_ptr<bc::SampleData> owned;
-    struct Retired { std::unique_ptr<bc::SampleData> data; juce::uint32 time; };
+    std::array<bc::SamplePtr, bc::kNumSamples> slotData {};
+    std::atomic<bc::SampleSet*> current { nullptr };
+    std::unique_ptr<bc::SampleSet> owned;
+    struct Retired { std::unique_ptr<bc::SampleSet> set; juce::uint32 time; };
     std::vector<Retired> graveyard;
 
-    juce::File samplePath;
-    juce::File pendingLoad;
+    struct PendingSlot { int slot; juce::File file; int beats; };
+    std::vector<PendingSlot> pending;
     juce::CriticalSection pendingLock;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (BreakCloudProcessor)

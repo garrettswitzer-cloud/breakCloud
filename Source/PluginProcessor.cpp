@@ -6,6 +6,7 @@ BreakCloudProcessor::BreakCloudProcessor()
       apvts (*this, nullptr, "breakCloud", bc::createLayout())
 {
     formats.registerBasicFormats();
+    for (auto& b : slotBeats) b.store (16);
     startTimer (100);
 }
 
@@ -23,7 +24,7 @@ bool BreakCloudProcessor::isBusesLayoutSupported (const BusesLayout& layouts) co
 
 void BreakCloudProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
-    engine.prepare (sampleRate, samplesPerBlock, apvts, vis);
+    engine.prepare (sampleRate, samplesPerBlock, apvts, vis, slotBeats);
 }
 
 void BreakCloudProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
@@ -35,7 +36,7 @@ void BreakCloudProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     {
         if (auto pos = host->getPosition())
         {
-            if (auto bpm = pos->getBpm())        { ht.hasBpm = true; ht.bpm = *bpm; }
+            if (auto bpm = pos->getBpm())         { ht.hasBpm = true; ht.bpm = *bpm; }
             if (auto ppq = pos->getPpqPosition()) { ht.hasPpq = true; ht.ppq = *ppq; }
             ht.playing = pos->getIsPlaying();
         }
@@ -45,8 +46,10 @@ void BreakCloudProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
 }
 
 //==============================================================================
-bool BreakCloudProcessor::loadSample (const juce::File& file, bool guessBeats)
+bool BreakCloudProcessor::setSlotFile (int slot, const juce::File& file, bool guessBeats)
 {
+    if (slot < 0 || slot >= bc::kNumSamples) return false;
+
     std::unique_ptr<juce::AudioFormatReader> reader (formats.createReaderFor (file));
     if (reader == nullptr)
         return false;
@@ -59,60 +62,98 @@ bool BreakCloudProcessor::loadSample (const juce::File& file, bool guessBeats)
     reader->read (&audio, 0, len, 0, true, nch > 1);
 
     auto sd = bc::analyseSample (std::move (audio), reader->sampleRate, file.getFileNameWithoutExtension());
-    if (sd->length() <= 1024)
+    if (sd->length() <= 1024 || sd->basePoints.empty())
         return false;
+    sd->file = file;
 
     // UI copies
+    auto& info = slotInfo[(size_t) slot];
     constexpr int bins = 600;
-    peaks.assign (bins, 0.0f);
+    info.peaks.assign (bins, 0.0f);
     for (int c = 0; c < sd->audio.getNumChannels(); ++c)
     {
         const float* d = sd->audio.getReadPointer (c);
         for (int i = 0; i < sd->length(); ++i)
         {
-            auto& pk = peaks[(size_t) ((juce::int64) i * bins / sd->length())];
+            auto& pk = info.peaks[(size_t) ((juce::int64) i * bins / sd->length())];
             pk = juce::jmax (pk, std::abs (d[i]));
         }
     }
-    onsetsNorm.clear();
+    info.onsetsNorm.clear();
     for (auto o : sd->onsets)
-        onsetsNorm.push_back ((float) o / (float) sd->length());
-    sampleName = sd->name;
+        info.onsetsNorm.push_back ((float) o / (float) sd->length());
+    info.name = sd->name;
+    info.file = file;
 
     if (guessBeats)
-    {
-        // Assume 4/4 and pick the beat count that gives a tempo between 90 and 180 bpm
-        const double secs = sd->length() / sd->sampleRate;
-        int b = 4;
-        while (b < 64 && b * 60.0 / secs < 90.0) b *= 2;
-        if (auto* p = apvts.getParameter ("beats"))
-        {
-            p->beginChangeGesture();
-            p->setValueNotifyingHost (p->convertTo0to1 ((float) b));
-            p->endChangeGesture();
-        }
-    }
+        slotBeats[(size_t) slot].store (sd->guessedBeats);
 
-    // Hand over to the audio thread. Keep the old one alive for a while.
-    current.store (sd.get(), std::memory_order_release);
+    slotData[(size_t) slot] = std::move (sd);
+    rebuildSet();
+    return true;
+}
+
+int BreakCloudProcessor::addSamples (const juce::Array<juce::File>& files)
+{
+    int loaded = 0;
+    int slot = 0;
+    for (auto& f : files)
+    {
+        while (slot < bc::kNumSamples && slotData[(size_t) slot] != nullptr) ++slot;
+        if (slot >= bc::kNumSamples) break;
+        if (setSlotFile (slot, f, true)) ++loaded;
+    }
+    return loaded;
+}
+
+void BreakCloudProcessor::clearSlot (int slot)
+{
+    if (slot < 0 || slot >= bc::kNumSamples) return;
+    slotData[(size_t) slot] = nullptr;
+    slotInfo[(size_t) slot] = {};
+    rebuildSet();
+}
+
+void BreakCloudProcessor::setSlotBeats (int slot, int beats)
+{
+    if (slot >= 0 && slot < bc::kNumSamples)
+        slotBeats[(size_t) slot].store (juce::jlimit (1, 64, beats));
+}
+
+int BreakCloudProcessor::numUsedSlots() const
+{
+    int n = 0;
+    for (auto& s : slotData) if (s != nullptr) ++n;
+    return n;
+}
+
+void BreakCloudProcessor::rebuildSet()
+{
+    auto set = std::make_unique<bc::SampleSet>();
+    set->slots = slotData;
+    set->buildCloud();
+
+    // Hand over to the audio thread. Keep the old set alive for a while:
+    // the audio thread may still read it during the current block.
+    current.store (set.get(), std::memory_order_release);
     if (owned != nullptr)
         graveyard.push_back ({ std::move (owned), juce::Time::getMillisecondCounter() });
-    owned = std::move (sd);
-
-    samplePath = file;
+    owned = std::move (set);
     ++sampleVersion;
-    return true;
 }
 
 void BreakCloudProcessor::timerCallback()
 {
-    juce::File f;
+    std::vector<PendingSlot> todo;
     {
         const juce::ScopedLock sl (pendingLock);
-        std::swap (f, pendingLoad);
+        std::swap (todo, pending);
     }
-    if (f.existsAsFile())
-        loadSample (f, false);
+    for (auto& p : todo)
+    {
+        if (p.file.existsAsFile() && setSlotFile (p.slot, p.file, false))
+            setSlotBeats (p.slot, p.beats);
+    }
 
     const auto now = juce::Time::getMillisecondCounter();
     graveyard.erase (std::remove_if (graveyard.begin(), graveyard.end(),
@@ -121,30 +162,74 @@ void BreakCloudProcessor::timerCallback()
 }
 
 //==============================================================================
+void BreakCloudProcessor::resetParam (juce::RangedAudioParameter* p)
+{
+    if (p == nullptr) return;
+    p->beginChangeGesture();
+    p->setValueNotifyingHost (p->getDefaultValue());
+    p->endChangeGesture();
+}
+
+void BreakCloudProcessor::resetGroup (const juce::String& group)
+{
+    for (auto* param : getParameters())
+        if (auto* r = dynamic_cast<juce::RangedAudioParameter*> (param))
+            if (bc::paramMeta (r->getParameterID()).group == group)
+                resetParam (r);
+}
+
+void BreakCloudProcessor::resetAll()
+{
+    for (auto* param : getParameters())
+        resetParam (dynamic_cast<juce::RangedAudioParameter*> (param));
+}
+
+//==============================================================================
 void BreakCloudProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
-    state.setProperty ("samplePath", samplePath.getFullPathName(), nullptr);
+    state.removeChild (state.getChildWithName ("SAMPLES"), nullptr);
+
+    juce::ValueTree samples ("SAMPLES");
+    for (int i = 0; i < bc::kNumSamples; ++i)
+    {
+        if (! slotInfo[(size_t) i].used()) continue;
+        juce::ValueTree s ("SLOT");
+        s.setProperty ("index", i, nullptr);
+        s.setProperty ("path", slotInfo[(size_t) i].file.getFullPathName(), nullptr);
+        s.setProperty ("beats", slotBeats[(size_t) i].load(), nullptr);
+        samples.appendChild (s, nullptr);
+    }
+    state.appendChild (samples, nullptr);
+
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
 
 void BreakCloudProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
-    if (auto xml = getXmlFromBinary (data, sizeInBytes))
-    {
-        if (xml->hasTagName (apvts.state.getType()))
-        {
-            auto state = juce::ValueTree::fromXml (*xml);
-            const juce::String path = state.getProperty ("samplePath").toString();
-            apvts.replaceState (state);
-            if (path.isNotEmpty())
-            {
-                const juce::ScopedLock sl (pendingLock);
-                pendingLoad = juce::File (path); // loaded on the message thread by the timer
-            }
-        }
-    }
+    auto xml = getXmlFromBinary (data, sizeInBytes);
+    if (xml == nullptr || ! xml->hasTagName (apvts.state.getType()))
+        return;
+
+    auto state = juce::ValueTree::fromXml (*xml);
+    std::vector<PendingSlot> toLoad;
+
+    auto samples = state.getChildWithName ("SAMPLES");
+    for (auto s : samples)
+        toLoad.push_back ({ (int) s.getProperty ("index"), juce::File (s.getProperty ("path").toString()),
+                            (int) s.getProperty ("beats", 16) });
+    state.removeChild (samples, nullptr);
+
+    // v0.1 sessions stored one path in a property
+    const juce::String oldPath = state.getProperty ("samplePath").toString();
+    if (oldPath.isNotEmpty() && toLoad.empty())
+        toLoad.push_back ({ 0, juce::File (oldPath), 16 });
+
+    apvts.replaceState (state);
+
+    const juce::ScopedLock sl (pendingLock);
+    pending = std::move (toLoad);   // loaded on the message thread by the timer
 }
 
 juce::AudioProcessorEditor* BreakCloudProcessor::createEditor()

@@ -1,23 +1,38 @@
 #pragma once
-// One playhead = a small pool of "taps". A retrigger starts a new tap and
-// fades the old one out over a few ms, so retriggers have no clicks.
+// A playhead has up to kMaxVoices grain voices. Each voice is a small pool of
+// "taps". A retrigger starts a new tap and fades the old one out over a few ms,
+// so retriggers have no clicks. Each tap remembers its own sample, gain and
+// stereo position, so voices can play different samples at the same time.
 
 #include "SampleData.h"
 #include <array>
 #include <climits>
+#include <cmath>
 
 namespace bc
 {
-class Playhead
+struct GrainStart
+{
+    const SampleData* sample = nullptr;
+    double pos = 0.0;       // start, in samples
+    double rate = 1.0;      // source samples per output sample (negative = reverse)
+    int gate = INT_MAX;     // grain length in output samples
+    double loopLen = 0.0;   // stutter loop length in source samples (0 = off)
+    float amp = 1.0f;       // voice gain
+    float spread = 0.0f;    // -1..1 position in the voice stereo spread
+    float panOffset = 0.0f; // extra pan from the point's sideways displacement (Warp Pan)
+};
+
+class Voice
 {
 public:
-    void prepare (double sr) { xfade = juce::jmax (1, (int) (0.004 * sr)); for (auto& t : taps) t = {}; }
+    void prepare (int xfadeSamples) { xfade = xfadeSamples; for (auto& t : taps) t = {}; }
 
-    void trigger (double pos, double rate, int gateSamples, double loopLen)
+    void trigger (const GrainStart& g)
     {
+        if (g.sample == nullptr || g.sample->length() <= 1) return;
         fadeOut (taps[(size_t) cur]);
 
-        // Pick a free tap, or steal the quietest one
         int pick = -1;
         float quietest = 2.0f;
         for (int i = 0; i < (int) taps.size(); ++i)
@@ -30,76 +45,84 @@ public:
 
         Tap& t = taps[(size_t) cur];
         t = {};
+        t.g = g;
         t.active = true;
-        t.pos = pos;
-        t.rate = rate;
-        t.gain = 0.0f;
+        t.pos = std::fmod (g.pos, (double) g.sample->length());
+        if (t.pos < 0) t.pos += g.sample->length();
         t.step = 1.0f / (float) xfade;
-        t.gate = gateSamples;
-        t.loopStart = pos;
-        t.loopLen = loopLen;
+        t.loopStart = t.pos;
     }
 
     void stop() { for (auto& t : taps) fadeOut (t); }
 
+    /** Fade out taps that play a sample which is no longer in the set. */
+    void dropMissing (const SampleSet& set)
+    {
+        for (auto& t : taps)
+            if (t.active && ! set.contains (t.g.sample))
+                t = {};   // the sample may be freed soon: cut, do not fade
+    }
+
     bool isActive() const { for (auto& t : taps) if (t.active) return true; return false; }
 
-    /** Position of the newest tap, in samples (or -1). */
+    const SampleData* currentSample() const { return taps[(size_t) cur].active ? taps[(size_t) cur].g.sample : nullptr; }
     double position() const { return taps[(size_t) cur].active ? taps[(size_t) cur].pos : -1.0; }
 
-    void render (const SampleData& sd, float* L, float* R, int n, float gL, float gR, float rateMul)
+    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul)
     {
-        const int len = sd.length();
-        if (len <= 1) return;
-
-        for (int s = 0; s < n; ++s)
+        for (int i = 0; i < (int) taps.size(); ++i)
         {
-            float l = 0.0f, r = 0.0f;
-            bool needLoop = false;
+            Tap& t = taps[(size_t) i];
+            if (! t.active) continue;
 
-            for (int i = 0; i < (int) taps.size(); ++i)
+            const auto* sd = t.g.sample;
+            const int len = sd->length();
+            const float p = juce::jlimit (-1.0f, 1.0f, pan + width * t.g.spread + t.g.panOffset);
+            const float a = (p + 1.0f) * juce::MathConstants<float>::pi * 0.25f;
+            const float gL = level * t.g.amp * std::cos (a);
+            const float gR = level * t.g.amp * std::sin (a);
+            const double inc = t.g.rate * rateMul;
+            const bool isCur = (i == cur);
+
+            for (int s = 0; s < n && t.active; ++s)
             {
-                Tap& t = taps[(size_t) i];
-                if (! t.active) continue;
+                L[s] += read (*sd, 0, t.pos, len) * t.gain * gL;
+                R[s] += read (*sd, 1, t.pos, len) * t.gain * gR;
 
-                l += read (sd, 0, t.pos, len) * t.gain;
-                r += read (sd, 1, t.pos, len) * t.gain;
-
-                const double inc = t.rate * rateMul;
                 t.pos += inc;
                 while (t.pos >= len) t.pos -= len;
                 while (t.pos < 0)    t.pos += len;
 
                 t.gain += t.step;
                 if (t.step > 0 && t.gain >= 1.0f) { t.gain = 1.0f; t.step = 0.0f; }
-                if (t.step < 0 && t.gain <= 0.0f) { t.gain = 0.0f; t.active = false; continue; }
+                if (t.step < 0 && t.gain <= 0.0f) { t.gain = 0.0f; t.active = false; break; }
 
-                if (++t.age == t.gate) fadeOut (t);
+                if (++t.age == t.g.gate) fadeOut (t);
 
-                if (i == cur && t.loopLen > 0.0 && t.step >= 0.0f)
+                if (isCur && t.g.loopLen > 0.0 && t.step >= 0.0f)
                 {
                     t.travelled += std::abs (inc);
-                    if (t.travelled >= t.loopLen) needLoop = true;
+                    if (t.travelled >= t.g.loopLen)
+                    {
+                        // Stutter: restart the loop on a new tap. The rest of this chunk
+                        // is rendered by the new tap on the next chunk (max 32 samples later).
+                        GrainStart g = t.g;
+                        g.pos = t.loopStart;
+                        trigger (g);
+                        break;
+                    }
                 }
             }
-
-            if (needLoop)
-            {
-                const Tap old = taps[(size_t) cur];
-                trigger (old.loopStart, old.rate, old.gate, old.loopLen);
-            }
-
-            L[s] += l * gL;
-            R[s] += r * gR;
         }
     }
 
 private:
     struct Tap
     {
-        double pos = 0, rate = 1, loopStart = 0, loopLen = 0, travelled = 0;
+        GrainStart g;
+        double pos = 0, loopStart = 0, travelled = 0;
         float gain = 0, step = 0;
-        int age = 0, gate = INT_MAX;
+        int age = 0;
         bool active = false;
     };
 
@@ -113,7 +136,7 @@ private:
     {
         const int c = juce::jmin (ch, sd.audio.getNumChannels() - 1);
         const auto* d = sd.audio.getReadPointer (c);
-        const int i0 = (int) pos;
+        const int i0 = juce::jlimit (0, len - 1, (int) pos);
         const int i1 = i0 + 1 < len ? i0 + 1 : 0;
         const float f = (float) (pos - i0);
         return d[i0] + (d[i1] - d[i0]) * f;
@@ -122,5 +145,35 @@ private:
     std::array<Tap, 4> taps {};
     int cur = 0;
     int xfade = 192;
+};
+
+class Playhead
+{
+public:
+    void prepare (double sr)
+    {
+        const int xf = juce::jmax (1, (int) (0.004 * sr));
+        for (auto& v : voices) v.prepare (xf);
+    }
+
+    void trigger (int voice, const GrainStart& g) { voices[(size_t) voice].trigger (g); }
+
+    /** Stop the voices from `first` up (used when the voice count drops). */
+    void stopFrom (int first) { for (int v = first; v < kMaxVoices; ++v) voices[(size_t) v].stop(); }
+    void stop() { stopFrom (0); }
+    void dropMissing (const SampleSet& set) { for (auto& v : voices) v.dropMissing (set); }
+
+    bool isActive() const { for (auto& v : voices) if (v.isActive()) return true; return false; }
+    const Voice& voice (int v) const { return voices[(size_t) v]; }
+
+    void render (float* L, float* R, int n, float level, float pan, float width, float rateMul)
+    {
+        for (auto& v : voices)
+            if (v.isActive())
+                v.render (L, R, n, level, pan, width, rateMul);
+    }
+
+private:
+    std::array<Voice, kMaxVoices> voices;
 };
 } // namespace bc

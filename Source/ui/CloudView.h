@@ -1,19 +1,25 @@
 #pragma once
 // 3D point-cloud view.
-//   x = time in the sample, y = brightness, z = loudness.
+//   x = time in the sample, y = brightness, z = loudness. Points are tinted by sample slot.
 // Drag a probe's cross handle to move it (writes PHn Probe X/Y).
 // Drag the attractor ring to move it (writes Attract X/Y).
 // Drag empty space to orbit the view. Double-click to reset the view.
 
-#include "../PluginProcessor.h"
-#include "Style.h"
+#include "Controls.h"
 
 namespace bc::ui
 {
 class CloudView : public juce::Component, private juce::Timer
 {
 public:
-    explicit CloudView (BreakCloudProcessor& p) : proc (p) { startTimerHz (60); }
+    explicit CloudView (BreakCloudProcessor& p) : proc (p)
+    {
+        tagHelp (*this, "Cloud",
+                 "Each dot is a grain: left-right = time, bottom-top = brightness, depth = loudness. "
+                 "Coloured circles are the probes; a small ring marks the point each voice is playing now. Drag a cross to move a probe, drag the white ring to move the attractor, "
+                 "drag empty space to rotate. Drop audio files here to add samples.");
+        startTimerHz (60);
+    }
 
     void paint (juce::Graphics& g) override
     {
@@ -22,25 +28,28 @@ public:
 
         const auto& vis = proc.vis;
         const int np = vis.numPoints.load();
+        constexpr int F = VisualState::pointFields;
+        const bool multi = proc.numUsedSlots() > 1;
 
         if (np == 0)
         {
             g.setColour (col::dim);
             g.setFont (mono (12.0f));
-            g.drawText ("drop a break here  /  LOAD", getLocalBounds(), juce::Justification::centred);
+            g.drawText ("drop breaks here  /  + ADD SAMPLES", getLocalBounds(), juce::Justification::centred);
         }
 
-        // Points
         for (int j = 0; j < np; ++j)
         {
-            const float x = vis.pts[(size_t) j * 4 + 0].load (std::memory_order_relaxed);
-            const float y = vis.pts[(size_t) j * 4 + 1].load (std::memory_order_relaxed);
-            const float z = vis.pts[(size_t) j * 4 + 2].load (std::memory_order_relaxed);
-            const float glow = vis.pts[(size_t) j * 4 + 3].load (std::memory_order_relaxed);
+            const float x = vis.pts[(size_t) (j * F + 0)].load (std::memory_order_relaxed);
+            const float y = vis.pts[(size_t) (j * F + 1)].load (std::memory_order_relaxed);
+            const float z = vis.pts[(size_t) (j * F + 2)].load (std::memory_order_relaxed);
+            const float glow = vis.pts[(size_t) (j * F + 3)].load (std::memory_order_relaxed);
+            const int smp = (int) vis.pts[(size_t) (j * F + 4)].load (std::memory_order_relaxed);
             float depth = 1.0f;
             const auto s = project (x, y, z, &depth);
             const float size = (1.0f + 2.2f * z + 3.5f * glow) * depth;
-            g.setColour (col::white.withAlpha (juce::jlimit (0.08f, 1.0f, 0.15f + 0.7f * z + glow))
+            const auto base = multi ? col::sample (smp) : col::white;
+            g.setColour (base.withAlpha (juce::jlimit (0.08f, 1.0f, 0.15f + 0.7f * z + glow))
                              .interpolatedWith (col::head (0), juce::jlimit (0.0f, 1.0f, glow * 0.8f)));
             g.fillRect (s.x - size * 0.5f, s.y - size * 0.5f, size, size);
         }
@@ -73,21 +82,19 @@ public:
             const float px = vis.probes[base + 0].load(), py = vis.probes[base + 1].load();
             const float pr = vis.probes[base + 2].load();
             const int cand = (int) vis.probes[base + 4].load();
+            const int held = (int) vis.probes[base + 5].load();
             const auto colour = col::head (i);
 
-            // Orbit around the (unmodulated) base position
             const float bx = rawParam (phId (i, "x")), by = rawParam (phId (i, "y"));
             const float orbit = rawParam (phId (i, "orbit"));
             g.setColour (colour.withAlpha (0.18f));
             g.strokePath (circlePath (bx, by, orbit), juce::PathStrokeType (1.0f));
 
-            // Base handle
             const auto bh = project (bx, by, 0.5f);
             g.setColour (colour.withAlpha (0.8f));
             g.fillRect (bh.x - 5.0f, bh.y - 0.5f, 10.0f, 1.0f);
             g.fillRect (bh.x - 0.5f, bh.y - 5.0f, 1.0f, 10.0f);
 
-            // Catch radius around the live probe
             g.setColour (colour.withAlpha (0.35f + 0.5f * level));
             g.strokePath (circlePath (px, py, pr), juce::PathStrokeType (1.2f));
             const auto pc = project (px, py, 0.5f);
@@ -95,19 +102,55 @@ public:
 
             if (cand >= 0 && cand < np)
             {
-                const auto cp = project (vis.pts[(size_t) cand * 4].load(), vis.pts[(size_t) cand * 4 + 1].load(),
-                                         vis.pts[(size_t) cand * 4 + 2].load());
-                g.setColour (colour.withAlpha (0.6f));
-                g.drawLine (pc.x, pc.y, cp.x, cp.y, 1.0f);
+                const auto cp = project (vis.pts[(size_t) (cand * F)].load(), vis.pts[(size_t) (cand * F + 1)].load(),
+                                         vis.pts[(size_t) (cand * F + 2)].load());
+                g.setColour (colour.withAlpha (0.35f));
+                g.drawLine (pc.x, pc.y, cp.x, cp.y, 0.8f);
             }
 
             g.setFont (mono (10.0f));
-            g.drawText (juce::String (i + 1), (int) bh.x + 6, (int) bh.y - 14, 20, 12, juce::Justification::left);
+            g.drawText (juce::String (i + 1) + (held > 1 ? " x" + juce::String (held) : juce::String()),
+                        (int) bh.x + 6, (int) bh.y - 14, 40, 12, juce::Justification::left);
+        }
+
+        // What is sounding: a ring on the point each voice plays now, and a fading trail for voice 1.
+        // In sequence mode the trail walks along the time axis; when the cloud drives, it jumps to caught points.
+        for (int i = 0; i < kNumPlayheads; ++i)
+        {
+            auto& trail = trails[(size_t) i];
+            for (int v = 0; v < kMaxVoices; ++v)
+            {
+                const int pi = vis.playPt[(size_t) (i * kMaxVoices + v)].load();
+                if (v == 0)
+                {
+                    if (pi >= 0 && pi < np && (trail.empty() || trail.back() != pi)) trail.push_back (pi);
+                    if (pi < 0 && ! trail.empty()) trail.erase (trail.begin());
+                    while (trail.size() > 24) trail.erase (trail.begin());
+                }
+                if (pi < 0 || pi >= np) continue;
+                const auto sp = project (vis.pts[(size_t) (pi * F)].load(), vis.pts[(size_t) (pi * F + 1)].load(),
+                                         vis.pts[(size_t) (pi * F + 2)].load());
+                const float r = v == 0 ? 6.0f : 4.0f;
+                g.setColour (col::head (i).withAlpha (v == 0 ? 1.0f : 0.7f));
+                g.drawEllipse (sp.x - r, sp.y - r, r * 2.0f, r * 2.0f, v == 0 ? 1.6f : 1.0f);
+            }
+
+            for (size_t t = 0; t < trail.size(); ++t)
+            {
+                const int pi = trail[t];
+                if (pi >= np) continue;
+                const auto sp = project (vis.pts[(size_t) (pi * F)].load(), vis.pts[(size_t) (pi * F + 1)].load(),
+                                         vis.pts[(size_t) (pi * F + 2)].load());
+                const float a = (float) (t + 1) / (float) trail.size();
+                g.setColour (col::head (i).withAlpha (0.5f * a));
+                g.fillEllipse (sp.x - 1.5f, sp.y - 1.5f, 3.0f, 3.0f);
+            }
         }
 
         g.setColour (col::dim);
         g.setFont (mono (10.0f));
-        g.drawText ("x time   y bright   z loud", getLocalBounds().reduced (8, 6), juce::Justification::bottomLeft);
+        g.drawText ("x time   y bright   z loud      rings = sounding now", getLocalBounds().reduced (8, 6),
+                    juce::Justification::bottomLeft);
     }
 
     void mouseDown (const juce::MouseEvent& e) override
@@ -218,7 +261,6 @@ private:
         g.setColour (col::line.withAlpha (0.6f));
         for (int e = 0; e < 12; ++e)
         {
-            // 12 cube edges: vary one axis, the other two fixed at 0/1
             const int axis = e / 4, a = e & 1, b = (e >> 1) & 1;
             float p0[3], p1[3];
             for (int k = 0, o = 0; k < 3; ++k)
@@ -232,6 +274,7 @@ private:
     }
 
     BreakCloudProcessor& proc;
+    std::array<std::vector<int>, kNumPlayheads> trails;
     float yaw = 0.35f, pitch = 0.25f, autoT = 0.0f;
     float startYaw = 0, startPitch = 0, startX = 0, startY = 0;
     juce::Point<float> startPos;
@@ -240,39 +283,66 @@ private:
 };
 
 //==============================================================================
+/** One waveform lane per loaded sample, with a line for every active grain voice. */
 class WaveStrip : public juce::Component, private juce::Timer
 {
 public:
-    explicit WaveStrip (BreakCloudProcessor& p) : proc (p) { startTimerHz (30); }
+    explicit WaveStrip (BreakCloudProcessor& p) : proc (p)
+    {
+        tagHelp (*this, "Samples",
+                 "One lane per sample. Ticks at the bottom are the detected slices. "
+                 "Coloured lines are the playing grains, in the colour of their playhead.");
+        startTimerHz (30);
+    }
 
     void paint (juce::Graphics& g) override
     {
         g.fillAll (col::bg);
-        const auto w = (float) getWidth(), h = (float) getHeight();
         g.setColour (col::line);
-        g.fillRect (0.0f, 0.0f, w, 1.0f);
+        g.fillRect (0, 0, getWidth(), 1);
 
-        const auto& pk = proc.peaks;
-        if (! pk.empty())
+        std::vector<int> used;
+        for (int s = 0; s < kNumSamples; ++s)
+            if (proc.slotInfo[(size_t) s].used()) used.push_back (s);
+        if (used.empty()) return;
+
+        const float w = (float) getWidth();
+        const float laneH = (float) (getHeight() - 2) / (float) used.size();
+
+        for (size_t lane = 0; lane < used.size(); ++lane)
         {
-            g.setColour (col::dim);
-            for (size_t i = 0; i < pk.size(); ++i)
+            const int s = used[lane];
+            const auto& info = proc.slotInfo[(size_t) s];
+            const float top = 2.0f + laneH * (float) lane;
+            const float mid = top + laneH * 0.5f;
+
+            g.setColour (col::sample (s).withAlpha (0.35f));
+            for (size_t i = 0; i < info.peaks.size(); ++i)
             {
-                const float x = w * (float) i / (float) pk.size();
-                const float a = pk[i] * (h * 0.42f);
-                g.fillRect (x, h * 0.5f - a, 1.0f, a * 2.0f);
+                const float x = w * (float) i / (float) info.peaks.size();
+                const float a = info.peaks[i] * laneH * 0.42f;
+                g.fillRect (x, mid - a, 1.0f, a * 2.0f);
             }
-            g.setColour (col::text.withAlpha (0.5f));
-            for (auto o : proc.onsetsNorm)
-                g.fillRect (o * w, h - 6.0f, 1.0f, 6.0f);
-        }
+            g.setColour (col::text.withAlpha (0.4f));
+            for (auto o : info.onsetsNorm)
+                g.fillRect (o * w, top + laneH - 4.0f, 1.0f, 4.0f);
 
-        for (int i = 0; i < kNumPlayheads; ++i)
-        {
-            const float pos = proc.vis.heads[(size_t) i].load();
-            if (pos < 0.0f) continue;
-            g.setColour (col::head (i));
-            g.fillRect (pos * w, 2.0f, 1.5f, h - 4.0f);
+            if (used.size() > 1)
+            {
+                g.setColour (col::dim);
+                g.setFont (mono (9.0f));
+                g.drawText ("S" + juce::String (s + 1), 4, (int) top, 24, 12, juce::Justification::left);
+            }
+
+            for (int i = 0; i < kNumPlayheads; ++i)
+                for (int v = 0; v < kMaxVoices; ++v)
+                {
+                    const auto k = (size_t) (i * kMaxVoices + v);
+                    const float pos = proc.vis.heads[k].load();
+                    if (pos < 0.0f || proc.vis.headSlot[k].load() != s) continue;
+                    g.setColour (col::head (i).withAlpha (v == 0 ? 1.0f : 0.55f));
+                    g.fillRect (pos * w, top + 1.0f, v == 0 ? 1.5f : 1.0f, laneH - 2.0f);
+                }
         }
     }
 

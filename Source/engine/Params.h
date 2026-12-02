@@ -3,17 +3,27 @@
 // Every value here is a host parameter. Ableton can automate it, MIDI-map it,
 // and Max for Live modulators can map to it. The internal mod matrix can also
 // target every float parameter (except the matrix amounts).
+//
+// Each parameter has a UI group and a help text. The editor's info bar shows the help.
+//
+// IMPORTANT: add new float parameters at the END of floatSpecs(). The matrix stores
+// destinations by index, so inserting in the middle changes old sessions.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <vector>
+#include <map>
 
 namespace bc
 {
 constexpr int kNumPlayheads = 4;
 constexpr int kNumMacros    = 8;
 constexpr int kNumLfos      = 4;
-constexpr int kNumSlots     = 16;
-constexpr int kMaxPoints    = 1024;
+constexpr int kNumSlots     = 16;   // mod matrix slots
+constexpr int kNumSamples   = 8;    // sample pool slots
+constexpr int kMaxVoices    = 8;    // grain voices per playhead
+constexpr int kMaxPoints    = 1024; // points per analysed sample
+constexpr int kMaxCloud     = 2048; // points in the combined cloud
+constexpr int kMaxDests     = 128;
 
 //==============================================================================
 // Modulation sources
@@ -30,6 +40,8 @@ enum Source
     NumSources
 };
 
+inline bool isBipolarSource (int s) { return s >= SrcLfo1 && s <= SrcLfo4; }
+
 inline juce::StringArray sourceNames()
 {
     return { "-",
@@ -40,6 +52,32 @@ inline juce::StringArray sourceNames()
              "Random", "Env Follow",
              "Cloud Energy", "Centroid X", "Centroid Y", "Collisions",
              "Probe 1 X", "Probe 1 Y" };
+}
+
+inline juce::String sourceHelp (int s)
+{
+    static const char* h[] = {
+        "No source. This slot does nothing.",
+        "LFO 1. Bipolar (-1 to +1). Set rate, shape and sync in the LFO 1 section.",
+        "LFO 2. Bipolar (-1 to +1).", "LFO 3. Bipolar (-1 to +1).", "LFO 4. Bipolar (-1 to +1).",
+        "Macro 1 (0 to 1). Map it in Ableton to control many destinations with one control.",
+        "Macro 2 (0 to 1).", "Macro 3 (0 to 1).", "Macro 4 (0 to 1).", "Macro 5 (0 to 1).",
+        "Macro 6 (0 to 1).", "Macro 7 (0 to 1).", "Macro 8 (0 to 1).",
+        "Velocity of the last MIDI note (0 to 1).",
+        "Note number of the last MIDI note (0 to 1 over the full MIDI range).",
+        "MIDI CC 1, the mod wheel (0 to 1).",
+        "Channel pressure or poly aftertouch (0 to 1).",
+        "Pitch bend (0 to 1, centre is 0.5).",
+        "MIDI CC 20 (0 to 1).", "MIDI CC 21 (0 to 1).", "MIDI CC 22 (0 to 1).", "MIDI CC 23 (0 to 1).",
+        "A new random value (0 to 1) on each grid tick.",
+        "The output level of breakCloud (0 to 1). Use it for feedback effects.",
+        "How fast the cloud points move (0 to 1). Kicks and turbulence increase it.",
+        "Centre of mass of the cloud, left to right (0 to 1).",
+        "Centre of mass of the cloud, bottom to top (0 to 1).",
+        "How many points the probes catch per second (60 per second = 1).",
+        "Live X position of probe 1, including its orbit (0 to 1).",
+        "Live Y position of probe 1, including its orbit (0 to 1)." };
+    return (s >= 0 && s < NumSources) ? juce::String (h[s]) : juce::String();
 }
 
 //==============================================================================
@@ -57,70 +95,152 @@ struct FloatSpec
     juce::NormalisableRange<float> range;
     float def;
     juce::String unit;
+    juce::String group;   // UI section
+    juce::String help;    // info bar text
 };
 
 inline std::vector<FloatSpec> floatSpecs()
 {
     std::vector<FloatSpec> s;
-    auto add = [&s] (const juce::String& id, const juce::String& name, float lo, float hi, float def,
-                     const juce::String& unit = {}, float centre = -1.0f)
+    juce::String group;
+    auto add = [&s, &group] (const juce::String& id, const juce::String& name, float lo, float hi, float def,
+                             const juce::String& unit, float centre, const juce::String& help, float step = 0.0f)
     {
-        juce::NormalisableRange<float> r (lo, hi);
+        juce::NormalisableRange<float> r (lo, hi, step);
         if (centre > lo && centre < hi)
             r.setSkewForCentre (centre);
-        s.push_back ({ id, name, r, def, unit });
+        s.push_back ({ id, name, r, def, unit, group, help });
     };
 
-    // Global
-    add ("amen",  "Amen",  0.0f, 1.0f, 0.5f);           // how much the cloud may re-order the break
-    add ("break", "Break", 0.0f, 1.0f, 0.2f);           // destruction: scales reverse / stutter / pitch jumps
-    add ("gain",  "Gain", -36.0f, 6.0f, -6.0f, "dB");
-    add ("bpm",   "Int BPM", 40.0f, 240.0f, 140.0f, "bpm"); // used only when the host gives no tempo
+    group = "global";
+    add ("amen",  "Amen",  0.0f, 1.0f, 0.75f, {}, -1,
+         "How often the playheads jump to the point their probe caught. 0 = play the break in order. 1 = jump on most ticks.");
+    add ("break", "Break", 0.0f, 1.0f, 0.2f, {}, -1,
+         "Destruction. Adds octave jumps and makes Reverse and Stutter more likely.");
+    add ("gain",  "Gain", -36.0f, 6.0f, -6.0f, "dB", -1, "Output level.");
+    add ("bpm",   "Int BPM", 40.0f, 240.0f, 140.0f, "bpm", -1,
+         "Tempo when the host gives no tempo (for example, in the standalone app).");
 
-    // Physics
-    add ("gravity",    "Gravity",   -1.0f, 1.0f, 0.0f);
-    add ("spring",     "Spring",     0.0f, 20.0f, 4.0f, {}, 4.0f);
-    add ("damping",    "Damping",    0.0f, 20.0f, 3.0f, {}, 3.0f);
-    add ("attract",    "Attract",   -2.0f, 2.0f, 0.0f);
-    add ("attractX",   "Attract X",  0.0f, 1.0f, 0.5f);
-    add ("attractY",   "Attract Y",  0.0f, 1.0f, 0.5f);
-    add ("turbulence", "Turbulence", 0.0f, 2.0f, 0.2f, {}, 0.5f);
-    add ("kick",       "Kick",       0.0f, 2.0f, 0.5f);
-    add ("spread",     "Spread",     0.0f, 2.0f, 1.0f);
+    group = "physics";
+    add ("gravity", "Gravity", -1.0f, 1.0f, 0.0f, {}, -1,
+         "Pushes all points down (dark) or up (bright). The probes then catch different sounds.");
+    add ("spring", "Spring", 0.0f, 20.0f, 4.0f, {}, 4.0f,
+         "Pulls each point back to its home position. High = the cloud stays tidy. Low = changes last longer.");
+    add ("damping", "Damping", 0.0f, 20.0f, 3.0f, {}, 3.0f,
+         "Removes motion. High = points stop quickly. Low = points bounce and swing.");
+    add ("attract", "Attract", -2.0f, 2.0f, 0.0f, {}, -1,
+         "Attractor strength. Positive pulls points to the ring in the cloud. Negative pushes them away.");
+    add ("attractX", "Attract X", 0.0f, 1.0f, 0.5f, {}, -1, "Attractor position, left to right (time).");
+    add ("attractY", "Attract Y", 0.0f, 1.0f, 0.5f, {}, -1, "Attractor position, bottom to top (brightness).");
+    add ("turbulence", "Turbulence", 0.0f, 2.0f, 0.2f, {}, 0.5f,
+         "A moving flow field that stirs the cloud. More turbulence = more change in the pattern.");
+    add ("kick", "Kick", 0.0f, 2.0f, 0.5f, {}, -1,
+         "How hard a probe pushes a point when it catches it. Kicked points fly away and come back on the spring.");
+    add ("spread", "Spread", 0.0f, 2.0f, 1.0f, {}, -1,
+         "Scales the cloud around its centre. Below 1 = squeeze points together. Above 1 = spread them out.");
 
-    // Effects
-    add ("stutter",    "Stutter",     0.0f, 1.0f, 0.15f);
-    add ("tapestop",   "Tapestop",    0.0f, 1.0f, 0.0f);
-    add ("tunnel",     "Tunnel",      0.0f, 1.0f, 0.0f);
-    add ("tunnelFreq", "Tunnel Freq", 40.0f, 2000.0f, 220.0f, "Hz", 300.0f);
-    add ("tunnelFb",   "Tunnel FB",   0.0f, 0.98f, 0.85f);
+    group = "fx";
+    add ("stutter", "Stutter", 0.0f, 1.0f, 0.15f, {}, -1,
+         "Chance that a retrigger loops a short part of the slice (1/2, 1/3, 1/4 or 1/8 of a tick). Break makes it more likely.");
+    add ("tapestop", "Tapestop", 0.0f, 1.0f, 0.0f, {}, -1,
+         "Chance of a tape stop on beat 4 of a bar. Playback slows to zero over one beat and starts again on the next bar.");
+    add ("tunnel", "Tunnel", 0.0f, 1.0f, 0.0f, {}, -1,
+         "Mix of a tuned resonant comb. Gives a hollow, pitched tone.");
+    add ("tunnelFreq", "Tunnel Freq", 40.0f, 2000.0f, 220.0f, "Hz", 300.0f, "Pitch of the tunnel resonance.");
+    add ("tunnelFb", "Tunnel FB", 0.0f, 0.98f, 0.85f, {}, -1, "Tunnel feedback. High = long, ringing tone.");
 
-    // Playheads (probes)
     const float pans[kNumPlayheads] = { 0.0f, -0.4f, 0.4f, 0.0f };
     for (int i = 0; i < kNumPlayheads; ++i)
     {
+        group = "ph" + juce::String (i + 1);
         const juce::String n = "PH" + juce::String (i + 1) + " ";
-        add (phId (i, "x"),         n + "Probe X",    0.0f, 1.0f, 0.2f + 0.2f * (float) i);
-        add (phId (i, "y"),         n + "Probe Y",    0.0f, 1.0f, 0.5f);
-        add (phId (i, "orbit"),     n + "Orbit",      0.0f, 0.5f, 0.15f);
-        add (phId (i, "orbitRate"), n + "Orbit Rate", -4.0f, 4.0f, 0.2f, "Hz");
-        add (phId (i, "catch"),     n + "Catch",      0.01f, 0.3f, 0.06f, {}, 0.08f);
-        add (phId (i, "density"),   n + "Density",    0.0f, 1.0f, 0.8f);
-        add (phId (i, "jump"),      n + "Jump",       0.0f, 1.0f, 0.5f);
-        add (phId (i, "grain"),     n + "Grain",      10.0f, 1000.0f, 1000.0f, "ms", 200.0f);
-        add (phId (i, "pitch"),     n + "Pitch",     -24.0f, 24.0f, 0.0f, "st");
-        add (phId (i, "reverse"),   n + "Reverse",    0.0f, 1.0f, 0.1f);
-        add (phId (i, "level"),     n + "Level",      0.0f, 1.0f, i == 0 ? 1.0f : 0.0f);
-        add (phId (i, "pan"),       n + "Pan",       -1.0f, 1.0f, pans[i]);
+        add (phId (i, "x"), n + "Probe X", 0.0f, 1.0f, 0.2f + 0.2f * (float) i, {}, -1,
+             "Centre of the probe orbit, left to right. Left = start of the sample, right = end.");
+        add (phId (i, "y"), n + "Probe Y", 0.0f, 1.0f, 0.5f, {}, -1,
+             "Centre of the probe orbit, bottom to top. Bottom = dark sounds (kicks), top = bright sounds (hats).");
+        add (phId (i, "orbit"), n + "Orbit", 0.0f, 0.5f, 0.15f, {}, -1, "Radius of the probe's circular path.");
+        add (phId (i, "orbitRate"), n + "Orbit Rate", -4.0f, 4.0f, 0.2f, "Hz", -1,
+             "Speed of the probe on its orbit. Negative = the other direction.");
+        add (phId (i, "catch"), n + "Catch", 0.01f, 0.3f, 0.06f, {}, 0.08f,
+             "Radius of the probe. Larger = it catches points more often and from further away.");
+        add (phId (i, "density"), n + "Density", 0.0f, 1.0f, 0.8f, {}, -1,
+             "Chance that this playhead retriggers on a tick. If it does not, it keeps playing.");
+        add (phId (i, "jump"), n + "Jump", 0.0f, 1.0f, 0.75f, {}, -1,
+             "Chance to jump to the caught point instead of the next part of the break. Amen scales this.");
+        add (phId (i, "grain"), n + "Grain", 10.0f, 1000.0f, 1000.0f, "ms", 200.0f,
+             "Length of each grain. Max = no gate. Short = clicks and granular textures.");
+        add (phId (i, "pitch"), n + "Pitch", -24.0f, 24.0f, 0.0f, "st", -1, "Transpose in semitones. This also changes speed.");
+        add (phId (i, "reverse"), n + "Reverse", 0.0f, 1.0f, 0.1f, {}, -1,
+             "Chance to play a retriggered slice backwards. Break makes it more likely.");
+        add (phId (i, "level"), n + "Level", 0.0f, 1.0f, i == 0 ? 1.0f : 0.0f, {}, -1,
+             "Volume of this playhead. At 0 the playhead and its probe are off.");
+        add (phId (i, "pan"), n + "Pan", -1.0f, 1.0f, pans[i], {}, -1, "Stereo position.");
     }
 
+    group = "macros";
     for (int i = 0; i < kNumMacros; ++i)
-        add (macroId (i), "Macro " + juce::String (i + 1), 0.0f, 1.0f, 0.0f);
+        add (macroId (i), "Macro " + juce::String (i + 1), 0.0f, 1.0f, 0.0f, {}, -1,
+             "A free control. Use it as a matrix source, and map it in Ableton or from MIDI.");
 
     for (int i = 0; i < kNumLfos; ++i)
-        add (lfoId (i, "rate"), "LFO " + juce::String (i + 1) + " Rate", 0.01f, 20.0f,
-             0.5f / (float) (i + 1), "Hz", 1.0f);
+    {
+        group = "lfo" + juce::String (i + 1);
+        add (lfoId (i, "rate"), "LFO " + juce::String (i + 1) + " Rate", 0.01f, 20.0f, 0.5f / (float) (i + 1), "Hz", 1.0f,
+             "LFO speed when Sync is Free.");
+    }
 
+    // ---- Added in v0.2 (keep at the end) ----
+    for (int i = 0; i < kNumPlayheads; ++i)
+    {
+        group = "ph" + juce::String (i + 1);
+        const juce::String n = "PH" + juce::String (i + 1) + " ";
+        add (phId (i, "voices"), n + "Voices", 1.0f, (float) kMaxVoices, 1.0f, {}, -1,
+             "Grains that play at the same time. Extra voices play the other points the probe holds, so one tick layers several sounds.",
+             1.0f);
+        add (phId (i, "spray"), n + "Spray", 0.0f, 1.0f, 0.0f, {}, -1,
+             "Random offset of each grain start, up to two ticks. Smears and doubles the hits.");
+        add (phId (i, "width"), n + "Width", 0.0f, 1.0f, 0.5f, {}, -1,
+             "Stereo spread of the voices around Pan.");
+    }
+
+    // ---- Added in v0.3 (keep at the end) ----
+    group = "warp";
+    add ("warpPitch", "Warp Pitch", -1.0f, 1.0f, 0.5f, {}, -1,
+         "How much a point's vertical displacement bends its pitch. A point pushed up 0.25 plays about 6 semitones higher at 0.5. "
+         "This makes physics audible: kicked and pulled points sound different.");
+    add ("warpPan", "Warp Pan", -1.0f, 1.0f, 0.5f, {}, -1,
+         "How much a point's sideways displacement moves it in stereo.");
+    add ("warpLevel", "Warp Level", 0.0f, 1.0f, 0.3f, {}, -1,
+         "How much a point's depth displacement changes its volume. Points pushed to the front play louder.");
+
+    group = "filter";
+    add ("filterCutoff", "Filter Cutoff", 20.0f, 20000.0f, 20000.0f, "Hz", 1000.0f, "Filter frequency. Set the filter type to use it.");
+    add ("filterRes", "Filter Res", 0.0f, 1.0f, 0.15f, {}, -1, "Filter resonance. High = a sharp peak at the cutoff.");
+
+    group = "drive";
+    add ("drive", "Drive", 0.0f, 1.0f, 0.0f, {}, -1, "Overdrive. Soft saturation that gets harder as you turn it up.");
+    add ("driveTone", "Drive Tone", 0.0f, 1.0f, 0.6f, {}, -1, "Brightness after the drive. Low = darker.");
+    add ("crushBits", "Crush Bits", 2.0f, 16.0f, 16.0f, "bit", -1, "Bit depth. 16 = clean. Low = gritty, stepped sound.");
+    add ("crushRate", "Crush Rate", 0.0f, 1.0f, 0.0f, {}, -1, "Sample-rate reduction. 0 = off. High = aliased, lo-fi sound.");
+
+    group = "delay";
+    add ("delayMix", "Delay Mix", 0.0f, 1.0f, 0.0f, {}, -1, "Level of the tempo-synced delay.");
+    add ("delayFb", "Delay FB", 0.0f, 0.95f, 0.4f, {}, -1, "Delay feedback. High = many repeats.");
+    add ("delayTone", "Delay Tone", 0.0f, 1.0f, 0.6f, {}, -1, "Brightness of the repeats. Low = each repeat gets darker.");
+    add ("delayWidth", "Delay Width", 0.0f, 1.0f, 0.7f, {}, -1, "Ping-pong amount. 0 = mono repeats, 1 = repeats bounce left and right.");
+
+    group = "reverb";
+    add ("reverbMix", "Reverb Mix", 0.0f, 1.0f, 0.0f, {}, -1, "Level of the reverb.");
+    add ("reverbSize", "Reverb Size", 0.0f, 1.0f, 0.6f, {}, -1, "Room size. High = long tail.");
+    add ("reverbDamp", "Reverb Damp", 0.0f, 1.0f, 0.5f, {}, -1, "High-frequency damping. High = darker tail.");
+    add ("reverbWidth", "Reverb Width", 0.0f, 1.0f, 1.0f, {}, -1, "Stereo width of the reverb.");
+
+    return s;
+}
+
+inline const std::vector<FloatSpec>& floatSpecsCached()
+{
+    static const std::vector<FloatSpec> s = floatSpecs();
     return s;
 }
 
@@ -129,7 +249,7 @@ inline const juce::StringArray& destinationIds()
     static const juce::StringArray ids = []
     {
         juce::StringArray a;
-        for (auto& f : floatSpecs())
+        for (auto& f : floatSpecsCached())
             a.add (f.id);
         return a;
     }();
@@ -144,13 +264,81 @@ inline double lfoSyncBeats (int i)        { static const double b[] = { 0, 16, 4
 inline juce::StringArray quantizeNames()  { return { "1/4", "1/8", "1/16", "1/32" }; }
 inline double quantizeBeats (int i)       { static const double b[] = { 1, 0.5, 0.25, 0.125 }; return b[juce::jlimit (0, 3, i)]; }
 inline juce::StringArray runModeNames()   { return { "Free", "Transport", "Gate" }; }
+inline juce::StringArray filterTypeNames() { return { "Off", "Low-pass", "Band-pass", "High-pass" }; }
+inline juce::StringArray delayTimeNames()  { return { "1/16", "1/8", "1/8 dot", "1/4", "1/4 dot", "1/2", "1 bar" }; }
+inline double delayTimeBeats (int i)       { static const double b[] = { 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 4.0 }; return b[juce::jlimit (0, 6, i)]; }
+
+/** Where the S&H and Smooth LFO shapes get their held value. */
+enum ShSource { ShRandom = 0, ShCaughtX, ShCaughtY, ShCaughtZ, ShCaughtSpeed, ShProbeX, ShProbeY, ShEnergy };
+inline juce::StringArray shSourceNames()
+{
+    return { "Random", "Caught X (time)", "Caught Y (bright)", "Caught Z (loud)", "Caught speed",
+             "Probe X", "Probe Y", "Cloud energy" };
+}
+inline juce::StringArray probeNames() { return { "PH1", "PH2", "PH3", "PH4" }; }
+
+inline juce::StringArray sampleSourceNames()
+{
+    juce::StringArray a { "All" };
+    for (int i = 0; i < kNumSamples; ++i) a.add ("S" + juce::String (i + 1));
+    return a;
+}
+
+//==============================================================================
+// UI group + help for every parameter (floats and choices)
+struct ParamMeta { juce::String group, help; };
+
+inline const std::map<juce::String, ParamMeta>& paramMetaMap()
+{
+    static const std::map<juce::String, ParamMeta> m = []
+    {
+        std::map<juce::String, ParamMeta> r;
+        for (auto& f : floatSpecsCached())
+            r[f.id] = { f.group, f.help };
+
+        r["quantize"] = { "global", "Grid for retriggers. Each tick, each playhead may jump, loop or keep playing." };
+        r["runMode"]  = { "global", "Free = always runs. Transport = runs while the host plays. Gate = runs while you hold a note." };
+        r["filterType"] = { "filter", "Filter type. Off = no filter." };
+        r["delayTime"]  = { "delay", "Delay time, synced to the tempo." };
+        r["snap"]     = { "global", "Off = a jump plays the caught grain itself, so each point is its own sound. On = it plays from the start of that grain's slice (tighter, but many points share one sound)." };
+
+        for (int i = 0; i < kNumPlayheads; ++i)
+            r[phId (i, "source")] = { "ph" + juce::String (i + 1),
+                                      "Which sample this playhead plays. All = it catches points from every sample and follows S1 in sequence." };
+
+        for (int i = 0; i < kNumLfos; ++i)
+        {
+            const juce::String g = "lfo" + juce::String (i + 1);
+            r[lfoId (i, "shape")] = { g, "LFO wave shape. S&H and Smooth hold a new value each cycle. S&H Source sets where the value comes from." };
+            r[lfoId (i, "shSrc")] = { g, "Where S&H and Smooth take their value from. Caught X/Y/Z = the position of the point that the selected "
+                                         "probe holds (time, brightness, loudness). Caught speed = how fast that point moves. Random = dice." };
+            r[lfoId (i, "shProbe")] = { g, "Which playhead's probe the S&H reads." };
+            r[lfoId (i, "sync")]  = { g, "Free = use Rate in Hz. Other values lock the LFO cycle to the beat." };
+        }
+        for (int i = 0; i < kNumSlots; ++i)
+        {
+            r[slotId (i, "src")] = { "matrix", "Modulation source for this slot." };
+            r[slotId (i, "dst")] = { "matrix", "The parameter that this slot changes." };
+            r[slotId (i, "amt")] = { "matrix", "How much the source moves the destination. Negative = opposite direction. Double-click = 0." };
+        }
+        return r;
+    }();
+    return m;
+}
+
+inline ParamMeta paramMeta (const juce::String& id)
+{
+    const auto& m = paramMetaMap();
+    auto it = m.find (id);
+    return it != m.end() ? it->second : ParamMeta {};
+}
 
 //==============================================================================
 inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 {
     using namespace juce;
     AudioProcessorValueTreeState::ParameterLayout layout;
-    const auto specs = floatSpecs();
+    const auto& specs = floatSpecsCached();
 
     for (auto& f : specs)
         layout.add (std::make_unique<AudioParameterFloat> (ParameterID { f.id, 1 }, f.name, f.range, f.def,
@@ -158,15 +346,24 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
 
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "quantize", 1 }, "Quantize", quantizeNames(), 2));
     layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "runMode", 1 }, "Run Mode", runModeNames(), 0));
-    layout.add (std::make_unique<AudioParameterInt>    (ParameterID { "beats", 1 }, "Beats", 1, 64, 16));
-    layout.add (std::make_unique<AudioParameterBool>   (ParameterID { "snap", 1 }, "Snap Onsets", true));
+    layout.add (std::make_unique<AudioParameterBool>   (ParameterID { "snap", 1 }, "Snap Onsets", false));
 
     for (int i = 0; i < kNumLfos; ++i)
     {
         const String n = "LFO " + String (i + 1);
-        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { lfoId (i, "shape"), 1 }, n + " Shape", lfoShapeNames(), i % 6));
-        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { lfoId (i, "sync"), 1 },  n + " Sync",  lfoSyncNames(), i == 0 ? 2 : 0));
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { lfoId (i, "shape"), 1 }, n + " Shape", lfoShapeNames(), i == 3 ? 4 : i % 6));
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { lfoId (i, "sync"), 1 },  n + " Sync",  lfoSyncNames(),
+                                                            i == 0 ? 2 : (i == 3 ? 5 : 0)));
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { lfoId (i, "shSrc"), 1 }, n + " S&H Source", shSourceNames(),
+                                                            i == 3 ? (int) ShCaughtY : (int) ShRandom));
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { lfoId (i, "shProbe"), 1 }, n + " S&H Probe", probeNames(), 0));
     }
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "filterType", 1 }, "Filter Type", filterTypeNames(), 0));
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { "delayTime", 1 }, "Delay Time", delayTimeNames(), 2));
+
+    for (int i = 0; i < kNumPlayheads; ++i)
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { phId (i, "source"), 1 },
+                                                            "PH" + String (i + 1) + " Source", sampleSourceNames(), 0));
 
     // Mod matrix: 16 slots of source -> destination * amount
     StringArray destNames { "-" };
@@ -185,7 +382,8 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     const Def defs[] = { { SrcLfo1,        "ph1_y",    0.25f },
                          { SrcModWheel,    "break",    0.6f  },
                          { SrcCloudEnergy, "tunnel",   0.3f  },
-                         { SrcLfo2,        "attractX", 0.3f  } };
+                         { SrcLfo2,        "attractX", 0.3f  },
+                         { SrcLfo4,        "filterCutoff", 0.25f } };
     constexpr int numDefs = (int) (sizeof (defs) / sizeof (defs[0]));
 
     for (int i = 0; i < kNumSlots; ++i)

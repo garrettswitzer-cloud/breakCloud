@@ -3,59 +3,78 @@
 using namespace bc;
 using namespace bc::ui;
 
+namespace
+{
+constexpr int kTop = 40, kInfo = 40, kPerf = 84, kRight = 470, kWave = 64;
+}
+
 BreakCloudEditor::BreakCloudEditor (BreakCloudProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), cloud (p), wave (p)
+    : AudioProcessorEditor (&p), proc (p), registry (p), cloud (p), wave (p), accordion (p, registry), info (p, registry)
 {
     setLookAndFeel (&lnf);
 
     addAndMakeVisible (cloud);
     addAndMakeVisible (wave);
+    addAndMakeVisible (accordion);
+    addAndMakeVisible (info);
 
-    tabs.setTabBarDepth (28);
-    tabs.setOutline (0);
-    tabs.addTab ("matrix",    col::bg, new MatrixView (p), true);
-    tabs.addTab ("playheads", col::bg, new ParamList (p, [] (const juce::String& id) { return id.startsWith ("ph"); }), true);
-    tabs.addTab ("pool",      col::bg, new ParamList (p, [] (const juce::String& id)
-                                       { return ! id.startsWith ("ph") && ! id.startsWith ("mod"); }), true);
-    addAndMakeVisible (tabs);
+    addButton.onClick = [this] { openFileChooser(); };
+    tagHelp (addButton, "Add samples", "Load one or more audio files into the free sample slots. You can also drop files on the cloud.");
+    addAndMakeVisible (addButton);
 
-    loadButton.onClick = [this] { openFileChooser(); };
-    addAndMakeVisible (loadButton);
+    initButton.onClick = [this]
+    {
+        const auto now = juce::Time::getMillisecondCounter();
+        if (initArmedAt != 0 && now - initArmedAt < 3000)
+        {
+            proc.resetAll();
+            initArmedAt = 0;
+            initButton.setButtonText ("INIT");
+        }
+        else
+        {
+            initArmedAt = now;
+            initButton.setButtonText ("SURE?");
+        }
+    };
+    tagHelp (initButton, "Init all",
+             "Resets every parameter, including the mod matrix, to its default. Click twice within 3 seconds. Samples stay loaded.");
+    addAndMakeVisible (initButton);
 
-    nameLabel.setFont (mono (12.0f));
-    nameLabel.setColour (juce::Label::textColourId, col::white);
-    addAndMakeVisible (nameLabel);
+    summary.setFont (mono (11.0f));
+    summary.setColour (juce::Label::textColourId, col::text);
+    addAndMakeVisible (summary);
 
-    quantizeBox.addItemList (quantizeNames(), 1);
-    runModeBox.addItemList (runModeNames(), 1);
-    beatsSlider.setTextBoxStyle (juce::Slider::TextBoxLeft, false, 34, 20);
-    addAndMakeVisible (quantizeBox);
-    addAndMakeVisible (runModeBox);
-    addAndMakeVisible (beatsSlider);
-    addAndMakeVisible (snapToggle);
-    quantizeA = std::make_unique<APVTS::ComboBoxAttachment> (p.apvts, "quantize", quantizeBox);
-    runModeA  = std::make_unique<APVTS::ComboBoxAttachment> (p.apvts, "runMode", runModeBox);
-    beatsA    = std::make_unique<APVTS::SliderAttachment>   (p.apvts, "beats", beatsSlider);
-    snapA     = std::make_unique<APVTS::ButtonAttachment>   (p.apvts, "snap", snapToggle);
+    quantizeBox = std::make_unique<ParamChoice> (p, "quantize", "QUANT");
+    runModeBox  = std::make_unique<ParamChoice> (p, "runMode", "RUN");
+    snapBox     = std::make_unique<ParamChoice> (p, "snap", "SNAP");
+    addAndMakeVisible (*quantizeBox);
+    addAndMakeVisible (*runModeBox);
+    addAndMakeVisible (*snapBox);
 
     const std::pair<const char*, const char*> knobDefs[] = {
         { "amen", "AMEN" }, { "break", "BREAK" }, { "gravity", "GRAV" }, { "spring", "SPRING" },
         { "damping", "DAMP" }, { "attract", "ATTRACT" }, { "turbulence", "TURB" }, { "kick", "KICK" },
-        { "spread", "SPREAD" }, { "stutter", "STUTTER" }, { "tapestop", "TAPE" }, { "tunnel", "TUNNEL" },
+        { "spread", "SPREAD" }, { "warpPitch", "WARP" }, { "stutter", "STUTTER" }, { "tapestop", "TAPE" },
+        { "tunnel", "TUNNEL" }, { "drive", "DRIVE" }, { "delayMix", "DELAY" }, { "reverbMix", "VERB" },
         { "gain", "GAIN" } };
     for (auto& [id, title] : knobDefs)
-        knobs.push_back (std::make_unique<Knob> (p.apvts, id, title));
+        perfKnobs.push_back (std::make_unique<ModKnob> (p, registry, id, title));
     for (int i = 0; i < kNumMacros; ++i)
-        knobs.push_back (std::make_unique<Knob> (p.apvts, macroId (i), "M" + juce::String (i + 1)));
-    for (auto& k : knobs)
+        perfKnobs.push_back (std::make_unique<ModKnob> (p, registry, macroId (i), "M" + juce::String (i + 1)));
+    for (auto& k : perfKnobs)
         addAndMakeVisible (*k);
 
-    setSize (1180, 720);
-    startTimerHz (5);
+    // Listen to every child for hover, so the info bar can follow the mouse
+    addMouseListener (this, true);
+
+    setSize (1280, 800);
+    startTimerHz (30);
 }
 
 BreakCloudEditor::~BreakCloudEditor()
 {
+    removeMouseListener (this);
     setLookAndFeel (nullptr);
 }
 
@@ -63,69 +82,98 @@ void BreakCloudEditor::paint (juce::Graphics& g)
 {
     g.fillAll (col::bg);
     g.setColour (col::line);
-    g.fillRect (0, 40, getWidth(), 1);
-    g.fillRect (getWidth() - 420, 41, 1, getHeight() - 41 - 96);
-    g.fillRect (0, getHeight() - 96, getWidth(), 1);
+    g.fillRect (0, kTop, getWidth(), 1);
+    g.fillRect (getWidth() - kRight - 1, kTop, 1, getHeight() - kTop - kInfo - kPerf);
+    g.fillRect (0, getHeight() - kPerf, getWidth(), 1);
 
     g.setColour (col::white);
     g.setFont (mono (15.0f));
-    g.drawText ("breakCloud", 14, 0, 140, 40, juce::Justification::centredLeft);
-
-    g.setColour (col::dim);
-    g.setFont (mono (10.0f));
-    const int x = getWidth() - 420;
-    g.drawText ("quant", x, 0, 34, 40, juce::Justification::centredLeft);
-    g.drawText ("beats", x + 272, 0, 36, 40, juce::Justification::centredLeft);
+    g.drawText ("breakCloud", 14, 0, 130, kTop, juce::Justification::centredLeft);
 }
 
 void BreakCloudEditor::resized()
 {
     auto b = getLocalBounds();
-    auto top = b.removeFromTop (40).reduced (8, 8);
-    top.removeFromLeft (140);
-    loadButton.setBounds (top.removeFromLeft (60));
+
+    auto top = b.removeFromTop (kTop).reduced (8, 7);
+    top.removeFromLeft (132);
+    addButton.setBounds (top.removeFromLeft (64));
     top.removeFromLeft (10);
-    nameLabel.setBounds (top.removeFromLeft (getWidth() - 420 - 260));
+    initButton.setBounds (top.removeFromRight (64));
+    top.removeFromRight (12);
+    snapBox->setBounds (top.removeFromRight (72));
+    top.removeFromRight (8);
+    runModeBox->setBounds (top.removeFromRight (150));
+    top.removeFromRight (8);
+    quantizeBox->setBounds (top.removeFromRight (120));
+    top.removeFromRight (8);
+    summary.setBounds (top);
 
-    const int x = getWidth() - 420;
-    quantizeBox.setBounds (x + 36, 8, 70, 24);
-    runModeBox.setBounds (x + 112, 8, 92, 24);
-    snapToggle.setBounds (x + 208, 8, 60, 24);
-    beatsSlider.setBounds (x + 308, 8, 104, 24);
+    auto perf = b.removeFromBottom (kPerf).reduced (8, 6);
+    const int kw = perf.getWidth() / (int) perfKnobs.size();
+    for (auto& k : perfKnobs)
+        k->setBounds (perf.removeFromLeft (kw));
 
-    auto bottom = b.removeFromBottom (96).reduced (10, 10);
-    const int kw = bottom.getWidth() / (int) knobs.size();
-    for (auto& k : knobs)
-        k->setBounds (bottom.removeFromLeft (kw));
+    info.setBounds (b.removeFromBottom (kInfo));
 
-    auto right = b.removeFromRight (420);
-    right.removeFromLeft (1);
-    tabs.setBounds (right);
+    auto right = b.removeFromRight (kRight);
+    accordion.setBounds (right);
+    b.removeFromRight (1);
 
-    wave.setBounds (b.removeFromBottom (56));
+    wave.setBounds (b.removeFromBottom (kWave));
     cloud.setBounds (b);
+}
+
+void BreakCloudEditor::updateInfo (juce::Component* c)
+{
+    for (; c != nullptr && c != this; c = c->getParentComponent())
+    {
+        const auto& props = c->getProperties();
+        if (props.contains ("paramId")) { info.showParam (props["paramId"].toString()); return; }
+        if (props.contains ("help"))    { info.showHelp (props["helpTitle"].toString(), props["help"].toString()); return; }
+    }
+    info.clear();
+}
+
+void BreakCloudEditor::updateSummary()
+{
+    int used = 0, points = proc.vis.numPoints.load();
+    juce::StringArray names;
+    for (auto& s : proc.slotInfo)
+        if (s.used()) { ++used; names.add (s.name); }
+
+    if (used == 0)
+        summary.setText ("no samples - drop breaks on the cloud", juce::dontSendNotification);
+    else if (used == 1)
+        summary.setText (names[0] + "   " + juce::String (points) + " points", juce::dontSendNotification);
+    else
+        summary.setText (juce::String (used) + " samples   " + juce::String (points) + " points", juce::dontSendNotification);
 }
 
 void BreakCloudEditor::timerCallback()
 {
+    registry.update();
+
     if (shownVersion != proc.sampleVersion)
     {
         shownVersion = proc.sampleVersion;
-        nameLabel.setText (proc.sampleName.isEmpty() ? juce::String ("no sample") : proc.sampleName,
-                           juce::dontSendNotification);
+        accordion.refreshSamples();
+    }
+    updateSummary();
+
+    if (initArmedAt != 0 && juce::Time::getMillisecondCounter() - initArmedAt > 3000)
+    {
+        initArmedAt = 0;
+        initButton.setButtonText ("INIT");
     }
 }
 
 void BreakCloudEditor::openFileChooser()
 {
-    chooser = std::make_unique<juce::FileChooser> ("Load a break", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                          [this] (const juce::FileChooser& fc)
-                          {
-                              const auto f = fc.getResult();
-                              if (f.existsAsFile())
-                                  proc.loadSample (f, true);
-                          });
+    chooser = std::make_unique<juce::FileChooser> ("Add samples", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles
+                              | juce::FileBrowserComponent::canSelectMultipleItems,
+                          [this] (const juce::FileChooser& fc) { proc.addSamples (fc.getResults()); });
 }
 
 bool BreakCloudEditor::isInterestedInFileDrag (const juce::StringArray& files)
@@ -139,7 +187,7 @@ bool BreakCloudEditor::isInterestedInFileDrag (const juce::StringArray& files)
 
 void BreakCloudEditor::filesDropped (const juce::StringArray& files, int, int)
 {
-    for (auto& f : files)
-        if (proc.loadSample (juce::File (f), true))
-            break;
+    juce::Array<juce::File> list;
+    for (auto& f : files) list.add (juce::File (f));
+    proc.addSamples (list);
 }

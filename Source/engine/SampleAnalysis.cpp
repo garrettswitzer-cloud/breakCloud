@@ -55,9 +55,9 @@ static std::vector<int> detectOnsets (const std::vector<float>& mono, double sr)
     return onsets;
 }
 
-std::unique_ptr<SampleData> analyseSample (juce::AudioBuffer<float>&& audio, double sampleRate, const juce::String& name)
+std::shared_ptr<SampleData> analyseSample (juce::AudioBuffer<float>&& audio, double sampleRate, const juce::String& name)
 {
-    auto sd = std::make_unique<SampleData>();
+    auto sd = std::make_shared<SampleData>();
     sd->audio = std::move (audio);
     sd->sampleRate = sampleRate;
     sd->name = name;
@@ -88,7 +88,7 @@ std::unique_ptr<SampleData> analyseSample (juce::AudioBuffer<float>&& audio, dou
         win[(size_t) j] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) j / (float) (fftSize - 1));
 
     std::vector<float> centroids ((size_t) nPts), louds ((size_t) nPts);
-    sd->points.resize ((size_t) nPts);
+    sd->basePoints.resize ((size_t) nPts);
 
     for (int k = 0; k < nPts; ++k)
     {
@@ -118,7 +118,7 @@ std::unique_ptr<SampleData> analyseSample (juce::AudioBuffer<float>&& audio, dou
         const float db = juce::Decibels::gainToDecibels (rms, -60.0f);
         louds[(size_t) k] = juce::jmap (db, -60.0f, 0.0f, 0.0f, 1.0f);
 
-        auto& p = sd->points[(size_t) k];
+        auto& p = sd->basePoints[(size_t) k];
         p.start = start;
         p.slice = sd->sliceOf (start);
     }
@@ -129,13 +129,19 @@ std::unique_ptr<SampleData> analyseSample (juce::AudioBuffer<float>&& audio, dou
 
     for (int k = 0; k < nPts; ++k)
     {
-        auto& p = sd->points[(size_t) k];
+        auto& p = sd->basePoints[(size_t) k];
         p.hx = 0.03f + 0.94f * (float) p.start / (float) len;
         p.hy = 0.05f + 0.90f * (centroids[(size_t) k] - cMin) / cRange;
         p.hz = juce::jlimit (0.0f, 1.0f, louds[(size_t) k]);
         p.loud = p.hz;
         p.x = p.hx; p.y = p.hy; p.z = p.hz;
     }
+
+    // Guess the beat count: assume 4/4 and a tempo between 90 and 180 bpm
+    const double secs = len / sampleRate;
+    int b = 1;
+    while (b < 64 && b * 60.0 / secs < 90.0) b *= 2;
+    sd->guessedBeats = b;
 
     return sd;
 }

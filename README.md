@@ -1,6 +1,6 @@
 # breakCloud
 
-A break-slicing instrument with a point cloud and physics. Each grain of a sample is a point in 3D (time × brightness × loudness). Physics moves the points. Orbiting probes catch them, and the caught points tell 4 playheads where to jump on the grid. Each playhead can play up to 8 grains at the same time, from up to 8 samples. When physics moves a point, its grain plays with a different pitch, pan and level. A built-in effect chain (filter, drive, crush, tunnel, delay, reverb) follows. It has 8 routings, and the routing can be modulated. Each sample has its own Pre and Post level, and each sample or playhead can skip any effect. 307 controls are host parameters, and a 16-slot mod matrix connects LFOs, MIDI and physics sources to 148 of them.
+A break-slicing instrument with a point cloud and physics. Each grain of a sample is a point in 3D (time × brightness × loudness). Physics moves the points. Orbiting probes catch them, and the caught points tell 4 playheads where to jump on the grid. Each playhead can play up to 8 grains at the same time, from up to 8 samples. When physics moves a point, its grain plays with a different pitch, pan and level. A built-in effect chain (filter, drive, crush, tunnel, delay, reverb) follows. It has 8 routings, and the routing can be modulated. Each sample has its own Pre and Post level, trim and pitch, and each sample or playhead can skip any effect. 387 controls are host parameters, and a 32-slot mod matrix connects LFOs, MIDI and physics sources to 172 of them.
 
 Personal research project. Inspired by the Infinite Digits AMENBREAK VST.
 
@@ -180,7 +180,7 @@ Solo and mute are host parameters, so you can automate them. They fade over abou
 
 ## Sample levels and effect switches
 
-Each sample row in the Samples section has a second line:
+Each sample row in the Samples section has three more lines. The second line holds the levels and the effect switches:
 
 ```
 PRE  ───────|──  0.0 dB   POST ───────|──  0.0 dB   [F][D][T][Y][R]
@@ -197,6 +197,28 @@ Each playhead header also has **F D T Y R** switches. A grain skips a block when
 PRE and POST are float parameters: you can modulate them in the matrix, automate them, and right-click them to type a value. Double-click sets 0 dB. The switches are host parameters, so Ableton can automate them.
 
 **How it works.** Each pair (sample, set of active effects) gets its own copy of the effect chain, so a reverb tail of S1 never mixes with the drive of S2. There are up to 10 copies. They are made when the plugin starts, not while it plays. Effects that are switched off cost no CPU. A copy that gets no input is kept until its tails are silent for 2 seconds. If more than 10 combinations play at the same time, the extra grains share a route of the same sample (they can then go through effects they skip).
+
+## Trim and pitch
+
+Lines 3 and 4 of each sample row hold the trim and the pitch. None of them changes the file: you can change them back at any time.
+
+```
+START ─|──────── 20.0%    END ──────|── 70.0%
+PITCH ───|────── -5.0 st  [VARISPEED  v]
+```
+
+| Control | What it does |
+|---|---|
+| **START**, **END** | The playable part of the sample, in % of the file. The playheads play only this part, the sequence loops in it, and the probes do not catch points outside it (they are dim in the cloud). A grain that reaches END starts again at START. |
+| **PITCH** | Playback pitch, −24 to +24 semitones. |
+| **VARISPEED** | Pitch changes the speed, as on tape or with Live's Re-Pitch. −12 st = half speed = the sample lasts twice as long. +12 st = half as long. |
+| **KEEP LENGTH** | The sample keeps its length in beats. Only the grains change pitch (granular pitch shift). Short grains sound cleaner. At large shifts you can hear the grain rate. |
+
+**Length.** **Beats** is the length of the whole file. A trim keeps the tempo, so the trimmed part plays for its share of the beats: 16 beats trimmed to 25–50 % plays for 4 beats. With VARISPEED the pitch then scales this: at −12 st the 4 beats become 8. The Focus view shows the result, for example `16 beats, plays 8.00   -12.0 st vari`.
+
+**Trim in the sample view.** Drag the left or right edge of the bright part in a lane or in the Focus waveform (the cursor changes over an edge). Double-click an edge to reset it. The parts outside the trim are dark.
+
+START, END and PITCH are matrix destinations. For example, an LFO on START scans through the break, and a Macro on PITCH works like a tape-speed fader. Right-click a fader to type a value. Double-click resets it.
 
 ## LFOs and cloud sample and hold
 
@@ -224,6 +246,10 @@ By default, **LFO 4** is an S&H on 1/8 notes that reads the brightness of the po
 | **Note Mode** | **Trigger** (default): a note from C1 up makes the next playhead jump to slice `(note − 36)` once, then the playhead follows the grid again. **Hold**: the playhead stays on that slice and ignores the grid and the cloud while you hold the key. **Off**: notes only feed the Velocity and Note matrix sources. |
 
 In **Hold** mode, a long note in a MIDI clip keeps the playhead on one slice, and the cloud and playhead controls have no effect while the note is held. Use Trigger if you want a clip note to start the break and let the cloud work.
+
+## Mod matrix
+
+The **Mod matrix** section has 32 slots. Each slot has a source, a destination and an amount. The list shows the slots in use and 2 empty slots (at least 8 rows). When you fill the last row, the next row appears. All 32 slots are host parameters (`Mod n Src`, `Mod n Dst`, `Mod n Amount`), so Ableton can automate them.
 
 ## Typing exact values
 
@@ -266,6 +292,8 @@ The sample view shows the loaded samples and what plays in them. It has three mo
 | **FOCUS** | A list of all samples on the left: colour, name, mute state, and one dot per playing voice. On the right, one big waveform of the selected sample, with numbered slices, a beat ruler, and a line for each playing grain in the colour of its playhead. **Click the waveform to hear the grain at that place.** |
 | **AUTO** (default) | Lanes for up to 3 samples, Focus for 4 or more. |
 
+In both modes the part outside the trim is dark. Drag its edges to trim (see "Trim and pitch").
+
 The mode and the selected sample are saved with the set.
 
 ## Multisampling
@@ -293,7 +321,7 @@ It also runs a **loading and session test** (`breakCloudTest.exe --load`). It ch
 - `.asd` files, folders and text drops load,
 - missing files, non-audio files and a full pool give a clear message,
 - a v0.1 session loads its sample and keeps its saved values,
-- a session round trip restores all 307 parameters, the samples and the per-slot beats,
+- a session round trip restores all 387 parameters, the samples and the per-slot beats,
 - a missing file stays in the session as "missing", and relinking it works.
 
 It also runs a **routing test** (`breakCloudTest.exe --route`). It checks that:
@@ -304,6 +332,14 @@ It also runs a **routing test** (`breakCloudTest.exe --route`). It checks that:
 - a sample or playhead that skips Drive, Reverb or all five blocks sounds identical to the same render with those effects off,
 - with two samples, the output equals the sum of each sample alone, and S2 can skip Reverb while S1 keeps it,
 - 4 routes with all effects render faster than real time.
+
+It also runs a **trim and pitch test** (`breakCloudTest.exe --play`). It follows the position of playhead 1 and checks that:
+
+- with no trim the whole file plays, at the file speed,
+- with a trim of 25–50 %, every position is inside the trim (also with probe jumps), and the loop is 2 of the 8 beats,
+- Varispeed −12 st doubles the loop length and halves the grain speed, and +12 st halves the loop,
+- Keep length −12 st keeps the loop length and halves the grain speed,
+- matrix slot 32 works.
 
 It also runs a **control sensitivity test**: each scenario makes a fresh instance, sets some controls, renders 8 bars, and checks that what plays changes as expected. Run only this part with `breakCloudTest.exe --sens`. It checks that:
 
@@ -324,7 +360,7 @@ Source/
   PluginEditor.*         window layout, hover tracking for the info bar
   engine/
     Params.h             the parameter pool, groups, help text, matrix sources
-    ModMatrix.h          16-slot source -> destination matrix
+    ModMatrix.h          32-slot source -> destination matrix
     BreakEngine.*        clock, physics, probes, ticks, voices, rendering
     SampleData.h         sample data, the sample pool (SampleSet), cloud points
     SampleAnalysis.cpp   onset detection, point-cloud features, beat guess
@@ -347,6 +383,16 @@ docs/ARCHITECTURE.md
 ```
 
 ## Changelog
+
+### 0.7.0 (2026-12-02)
+
+- **Fix: sample view did not move.** The lanes and the Focus waveform showed the playing grains only when you clicked a mode button. The view was made before the editor was on screen, and that stopped its refresh timer. It now refreshes at 30 fps. The cloud view had the same weak point and is fixed too.
+- **Trim.** Each sample has **START** and **END** (in % of the file, not destructive). Playheads play only that part, the probes skip points outside it, and the cloud and sample view dim them. Drag the trim edges in the sample view.
+- **Pitch.** Each sample has **PITCH** (−24 to +24 st) and a mode: **VARISPEED** (the length changes with the pitch) or **KEEP LENGTH** (the length stays, the grains change pitch).
+- **32 mod matrix slots** (was 16). The list shows the used slots and 2 empty ones.
+- The Samples section is shorter when slots are empty: an empty slot uses one line.
+- 387 host parameters (80 new), 172 matrix destinations (24 new). Sessions from 0.1 to 0.6 load; new controls get neutral values (0–100 %, 0 st, Varispeed, empty slots).
+- Trim and pitch test added (`--play`). The UI picture accepts `BC_SET="id=value,..."`.
 
 ### 0.6.0 (2026-12-02)
 

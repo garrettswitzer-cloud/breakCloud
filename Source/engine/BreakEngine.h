@@ -55,6 +55,8 @@ private:
     void publish (SampleSet* set);
     void updateSoloMute (const SampleSet* set, int len);
     void updateFxMasks();
+    void updateSlotPlay (const SampleSet* set);
+    double loopBeatsOf (int slot) const;
     int routeFor (int slot, int mask, int len);
     static float dbToGainOrSilent (float db) { return db <= -35.9f ? 0.0f : juce::Decibels::decibelsToGain (db); }
     int slotOfSample (const SampleSet* set, const SampleData* sd) const { return set != nullptr ? slotOf (*set, sd) : 0; }
@@ -80,6 +82,13 @@ private:
     std::array<juce::AudioParameterBool*, kNumSamples * kNumFxBlocks> smpFx {};
     std::array<juce::AudioParameterBool*, kNumPlayheads * kNumFxBlocks> phFx {};
     std::array<int, kNumSamples> iPre {}, iPost {};
+    // v0.7 trim and pitch, per slot. Updated each chunk (they can be modulated).
+    std::array<int, kNumSamples> iStart {}, iEnd {}, iPitch {};
+    std::array<juce::AudioParameterChoice*, kNumSamples> smpPitchMode {};
+    std::array<double, kNumSamples> trimLo {}, trimHi {};      // 0..1 of the file
+    std::array<double, kNumSamples> trimLoS {}, trimHiS {};    // in samples (of the loaded file)
+    std::array<double, kNumSamples> pitchF {};                  // playback rate factor, 2^(st/12)
+    std::array<bool, kNumSamples> varispeed {};
     std::array<float, kNumSamples> preGain {};
     SlotGains auditionGains {};
     bool routeOverflow = false;

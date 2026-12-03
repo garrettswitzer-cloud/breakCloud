@@ -95,18 +95,27 @@ public:
         refresh();
     }
 
-    static constexpr int kRowH = 48;   // line 1: name, points, M S, beats; line 2: Pre, Post, effect switches
-    int heightFor (int) const { return kNumSamples * kRowH + 40; }
+    // A loaded sample has 4 lines: name, points, M S, beats / Pre, Post, effect switches / Start, End / Pitch, mode.
+    // An empty slot has 1 line.
+    static constexpr int kRowH = 92, kEmptyRowH = 26;
+    int rowHeight (int slot) const { return proc.slotInfo[(size_t) slot].used() ? kRowH : kEmptyRowH; }
+    int heightFor (int) const
+    {
+        int h = 40;
+        for (int s = 0; s < kNumSamples; ++s) h += rowHeight (s);
+        return h;
+    }
 
     void refresh()
     {
         for (auto& r : rows) r->refresh();
+        resized();
     }
 
     void resized() override
     {
         auto b = getLocalBounds().reduced (6, 4);
-        for (auto& r : rows) r->setBounds (b.removeFromTop (kRowH));
+        for (int s = 0; s < kNumSamples; ++s) rows[(size_t) s]->setBounds (b.removeFromTop (rowHeight (s)));
         b.removeFromTop (4);
         addButton.setBounds (b.removeFromTop (26).removeFromLeft (140));
     }
@@ -119,8 +128,28 @@ private:
               mute (o.proc, "smp" + juce::String (s + 1) + "_mute", "M", juce::Colour (0xffd04a3a)),
               solo (o.proc, "smp" + juce::String (s + 1) + "_solo", "S", col::mod),
               pre  (o.proc, o.reg, smpId (s, "pre"),  "PRE"),
-              post (o.proc, o.reg, smpId (s, "post"), "POST")
+              post (o.proc, o.reg, smpId (s, "post"), "POST"),
+              start (o.proc, o.reg, smpId (s, "start"), "START", pctText, 40, 52),
+              end (o.proc, o.reg, smpId (s, "end"), "END", pctText, 34, 52),
+              pitch (o.proc, o.reg, smpId (s, "pitch"), "PITCH", stText, 40, 52)
         {
+            tagHelp (start, "Trim start",
+                     "Where the playable part of this sample starts, in % of the file. The file does not change. "
+                     "You can also drag the left edge in the sample view.");
+            tagHelp (end, "Trim end",
+                     "Where the playable part of this sample ends, in % of the file. You can also drag the right edge in the sample view.");
+            tagHelp (pitch, "Pitch",
+                     "Playback pitch in semitones. VARISPEED: the length changes too, -12 st = twice as long. "
+                     "KEEP LENGTH: the sample keeps its length, only the grains change pitch.");
+            addAndMakeVisible (start);
+            addAndMakeVisible (end);
+            addAndMakeVisible (pitch);
+            mode.addItemList ({ "VARISPEED", "KEEP LENGTH" }, 1);
+            modeA = std::make_unique<APVTS::ComboBoxAttachment> (o.proc.apvts, smpId (s, "pitchMode"), mode);
+            tagHelp (mode, "Pitch mode",
+                     "VARISPEED: pitch changes the speed, so the sample gets shorter or longer (like tape). "
+                     "KEEP LENGTH: the sample keeps its length in beats, the grains change pitch.");
+            addAndMakeVisible (mode);
             tagHelp (pre, "Pre level",
                      "Volume of this sample before the effects. It also sets how hard the sample drives "
                      "Drive / crush and the reverb. -36 dB = off.");
@@ -193,6 +222,8 @@ private:
             pts.setVisible (info.used());
             pre.setVisible (info.used());
             post.setVisible (info.used());
+            for (juce::Component* c : { (juce::Component*) &start, (juce::Component*) &end, (juce::Component*) &pitch, (juce::Component*) &mode })
+                c->setVisible (info.used());
             for (auto& c : fx) c->setVisible (info.used());
             pts.setText (juce::String (info.cloudPoints) + " pts  " + juce::String (info.msPerPoint, 1) + " ms",
                          juce::dontSendNotification);
@@ -219,8 +250,28 @@ private:
         void resized() override
         {
             auto all = getLocalBounds();
-            auto line2 = all.removeFromBottom (getHeight() - 26).withTrimmedBottom (3);
-            auto b = all;
+            auto b = all.removeFromTop (26);
+            auto line2 = all.removeFromTop (22);
+            // Lines 3 and 4 use the same columns as line 2 (left half | right half | switch column)
+            auto line3 = all.removeFromTop (22);
+            auto line4 = all.removeFromTop (20).withTrimmedBottom (2);
+            for (auto* ln : { &line3, &line4 })
+            {
+                ln->removeFromLeft (38);
+                ln->removeFromRight (18 * kNumFxBlocks + 6);
+            }
+            {
+                const int half = line3.getWidth() / 2;
+                start.setBounds (line3.removeFromLeft (half - 4));
+                line3.removeFromLeft (8);
+                end.setBounds (line3);
+            }
+            {
+                const int half = line4.getWidth() / 2;
+                pitch.setBounds (line4.removeFromLeft (half - 4));
+                line4.removeFromLeft (8);
+                mode.setBounds (line4.withWidth (juce::jmin (line4.getWidth(), 120)).reduced (0, 1));
+            }
             line2.removeFromLeft (38);
             for (int i = kNumFxBlocks - 1; i >= 0; --i)
             {
@@ -262,7 +313,11 @@ private:
         juce::Slider beats;
         juce::TextButton remove;
         ToggleChip mute, solo;
-        LevelSlider pre, post;
+        static juce::String pctText (double v) { return juce::String (v, 1) + "%"; }
+        static juce::String stText (double v)  { return (v > 0.0 ? "+" : "") + juce::String (v, 1) + " st"; }
+        LevelSlider pre, post, start, end, pitch;
+        juce::ComboBox mode;
+        std::unique_ptr<APVTS::ComboBoxAttachment> modeA;
         std::vector<std::unique_ptr<ToggleChip>> fx;
         bool dragOver = false;
     };
@@ -326,7 +381,24 @@ public:
         juce::ignoreUnused (reg);
     }
 
-    int heightFor (int) const { return 20 + kNumSlots * 24 + 6; }
+    // 32 slots. The panel shows the slots in use and 2 empty ones (at least 8), so the list grows as you fill it.
+    static constexpr int kMinRows = 8, kSpareRows = 2;
+
+    bool slotEmpty (int i) const
+    {
+        return proc.apvts.getRawParameterValue (slotId (i, "src"))->load() < 0.5f
+            && proc.apvts.getRawParameterValue (slotId (i, "dst"))->load() < 0.5f
+            && std::abs (proc.apvts.getRawParameterValue (slotId (i, "amt"))->load()) < 1.0e-4f;
+    }
+
+    int visibleRows() const
+    {
+        int last = -1;
+        for (int i = 0; i < kNumSlots; ++i) if (! slotEmpty (i)) last = i;
+        return juce::jlimit (kMinRows, kNumSlots, last + 1 + kSpareRows);
+    }
+
+    int heightFor (int) const { return 20 + visibleRows() * 24 + 6; }
 
     int activeSlots() const
     {
@@ -339,8 +411,13 @@ public:
     {
         auto b = getLocalBounds().reduced (6, 2);
         b.removeFromTop (18);
-        for (auto& r : rows)
+        const int shown = visibleRows();
+        for (int i = 0; i < (int) rows.size(); ++i)
         {
+            auto& r = rows[(size_t) i];
+            for (juce::Component* c : { (juce::Component*) &r->num, (juce::Component*) &r->src,
+                                        (juce::Component*) &r->dst, (juce::Component*) &r->amt })
+                c->setVisible (i < shown);
             auto row = b.removeFromTop (24).reduced (0, 2);
             r->num.setBounds (row.removeFromLeft (22));
             r->src.setBounds (row.removeFromLeft (104));
@@ -361,6 +438,7 @@ public:
 
         for (auto& r : rows)
         {
+            if (! r->src.isVisible()) continue;
             const auto a = r->src.getBounds(), d = r->dst.getBounds();
             g.setColour (col::dim);
             g.drawText (">", a.getRight(), a.getY(), d.getX() - a.getRight(), a.getHeight(), juce::Justification::centred);
@@ -734,6 +812,11 @@ private:
     {
         // Headers show live status (LFO value, caught points, active slots)
         for (auto& s : sections) s->repaint (0, 0, s->getWidth(), Section::kHeader);
+
+        // Some sections change height (sample rows, matrix rows as slots fill up): lay out again when one did
+        const int w = viewport.getWidth() - viewport.getScrollBarThickness();
+        for (auto& s : sections)
+            if (s->heightFor (w) != s->getHeight()) { layout(); break; }
     }
 
     void saveOpenState()

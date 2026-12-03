@@ -22,6 +22,7 @@ struct GrainStart
     float spread = 0.0f;    // -1..1 position in the voice stereo spread
     float panOffset = 0.0f; // extra pan from the point's sideways displacement (Warp Pan)
     int slot = 0;           // sample pool slot (for solo / mute gain)
+    double lo = 0.0, hi = 0.0; // trim range in samples; the grain wraps inside it (hi <= lo = the whole sample)
 };
 
 /** Where each sample slot's grains go for one chunk: the buffers of an effect route. */
@@ -62,8 +63,12 @@ public:
         t = {};
         t.g = g;
         t.active = true;
-        t.pos = std::fmod (g.pos, (double) g.sample->length());
-        if (t.pos < 0) t.pos += g.sample->length();
+        const double len = (double) g.sample->length();
+        if (! (t.g.hi > t.g.lo)) { t.g.lo = 0.0; t.g.hi = len; }
+        t.g.lo = juce::jlimit (0.0, len - 1.0, t.g.lo);
+        t.g.hi = juce::jlimit (t.g.lo + 1.0, len, t.g.hi);
+        // A start outside the trim (snapped onset, spray, reverse start) is moved to the nearest edge
+        t.pos = juce::jlimit (t.g.lo, t.g.hi - 1.0, std::fmod (g.pos + len, len));
         t.step = 1.0f / (float) xfade;
         t.loopStart = t.pos;
     }
@@ -121,8 +126,7 @@ public:
                 mg += mgStep;
 
                 t.pos += inc;
-                while (t.pos >= len) t.pos -= len;
-                while (t.pos < 0)    t.pos += len;
+                if (t.pos >= t.g.hi || t.pos < t.g.lo) t.pos = wrap (t.pos, t.g.lo, t.g.hi);   // stay inside the trim
 
                 t.gain += t.step;
                 if (t.step > 0 && t.gain >= 1.0f) { t.gain = 1.0f; t.step = 0.0f; }
@@ -156,6 +160,14 @@ private:
         int age = 0;
         bool active = false;
     };
+
+    static double wrap (double pos, double lo, double hi)
+    {
+        const double w = hi - lo;
+        double r = std::fmod (pos - lo, w);
+        if (r < 0) r += w;
+        return lo + r;
+    }
 
     void fadeOut (Tap& t) const
     {

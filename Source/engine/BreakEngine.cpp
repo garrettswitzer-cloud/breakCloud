@@ -59,6 +59,11 @@ void BreakEngine::prepare (double sampleRate, int, juce::AudioProcessorValueTree
     {
         iPre[(size_t) i] = idx (smpId (i, "pre"));
         iPost[(size_t) i] = idx (smpId (i, "post"));
+        iStart[(size_t) i] = idx (smpId (i, "start"));
+        iEnd[(size_t) i] = idx (smpId (i, "end"));
+        iPitch[(size_t) i] = idx (smpId (i, "pitch"));
+        smpPitchMode[(size_t) i] = dynamic_cast<juce::AudioParameterChoice*> (apvts.getParameter (smpId (i, "pitchMode")));
+        trimLo[(size_t) i] = 0.0; trimHi[(size_t) i] = 1.0; pitchF[(size_t) i] = 1.0; varispeed[(size_t) i] = true;
         for (int b = 0; b < kNumFxBlocks; ++b)
             smpFx[(size_t) (i * kNumFxBlocks + b)] = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (fxSwitchId ("smp" + juce::String (i + 1), b)));
     }
@@ -117,6 +122,34 @@ double BreakEngine::syncRate (const SampleSet& set, const SampleData& sd) const
     const int b = juce::jlimit (1, 64, (*slotBeats)[(size_t) slotOf (set, &sd)].load());
     const double loopSeconds = (double) b * 60.0 / juce::jmax (1.0, bpmNow);
     return (double) sd.length() / (loopSeconds * sr);
+}
+
+void BreakEngine::updateSlotPlay (const SampleSet* set)
+{
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        const auto k = (size_t) i;
+        double a = p (iStart[k]) * 0.01, b = p (iEnd[k]) * 0.01;
+        if (b < a) std::swap (a, b);
+        constexpr double minSpan = 0.01;   // at least 1 % of the file stays playable
+        if (b - a < minSpan) { b = juce::jmin (1.0, a + minSpan); a = b - minSpan; }
+        trimLo[k] = a; trimHi[k] = b;
+        const auto* sd = set != nullptr ? set->get (i) : nullptr;
+        const double len = sd != nullptr ? (double) sd->length() : 0.0;
+        trimLoS[k] = a * len; trimHiS[k] = b * len;
+        pitchF[k] = std::pow (2.0, (double) p (iPitch[k]) / 12.0);
+        varispeed[k] = smpPitchMode[k]->getIndex() == 0;
+    }
+}
+
+double BreakEngine::loopBeatsOf (int slot) const
+{
+    // Beats = the length of the whole file. The trim keeps the tempo, so the loop is the trimmed share of it.
+    // Varispeed: pitch also changes the speed, so -12 st = twice as long. Keep length: the pitch does not change it.
+    const auto k = (size_t) juce::jlimit (0, kNumSamples - 1, slot);
+    const double beats = (double) juce::jlimit (1, 64, (*slotBeats)[k].load());
+    const double l = beats * (trimHi[k] - trimLo[k]) / (varispeed[k] ? pitchF[k] : 1.0);
+    return juce::jmax (1.0 / 64.0, l);
 }
 
 const SampleData* BreakEngine::sequenceSample (const SampleSet& set, int playhead) const
@@ -291,6 +324,7 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
         computeSources (dt, set);
         matrix.compute (src);
         bpmNow = host.hasBpm ? host.bpm : (double) p (iBpm);
+        updateSlotPlay (set);
         updateSoloMute (set, len);
 
         // Audition: a click on a point plays its grain once, at its own pitch
@@ -300,7 +334,8 @@ void BreakEngine::process (juce::AudioBuffer<float>& out, const juce::MidiBuffer
             if (auto* sd = set->get (pt.sample))
             {
                 GrainStart g;
-                g.sample = sd; g.slot = pt.sample; g.pos = pt.start; g.rate = sd->sampleRate / sr;
+                g.sample = sd; g.slot = pt.sample; g.pos = pt.start; g.rate = sd->sampleRate / sr * pitchF[(size_t) pt.sample];
+                g.lo = trimLoS[(size_t) pt.sample]; g.hi = trimHiS[(size_t) pt.sample];
                 g.gate = (int) (0.35 * sr); g.amp = 1.0f;
                 audition.trigger (g);
                 vis->auditionPt.store (a);
@@ -652,6 +687,7 @@ void BreakEngine::updateProbes (SampleSet& set, float dt)
             const auto& pt = set.points[(size_t) j];
             if (source >= 0 && pt.sample != source) continue;
             if (! slotAudible[(size_t) pt.sample]) continue;   // muted / not soloed samples are not caught
+            if (pt.start < trimLoS[(size_t) pt.sample] || pt.start >= trimHiS[(size_t) pt.sample]) continue;   // trimmed out
             const float dx = pt.x - px, dy = pt.y - py, dz = (pt.z - pz) * zw;
             const float d2 = dx * dx + dy * dy + dz * dz;
             if (d2 >= r2) continue;
@@ -733,10 +769,12 @@ void BreakEngine::onTick (SampleSet& set, double tickBeat)
         const SampleData* seq = sequenceSample (set, i);
         if (seq == nullptr) continue;
 
-        const int loopBeats = juce::jlimit (1, 64, (*slotBeats)[(size_t) slotOf (set, seq)].load());
-        double inLoop = std::fmod (tickBeat, (double) loopBeats);
+        // The sequence walks through the trimmed part. Its length in beats follows trim and pitch (loopBeatsOf).
+        const int seqSlot = slotOf (set, seq);
+        const double loopBeats = loopBeatsOf (seqSlot);
+        double inLoop = std::fmod (tickBeat, loopBeats);
         if (inLoop < 0) inLoop += loopBeats;
-        const double seqPos = inLoop / loopBeats * seq->length();
+        const double seqPos = trimLoS[(size_t) seqSlot] + inLoop / loopBeats * (trimHiS[(size_t) seqSlot] - trimLoS[(size_t) seqSlot]);
 
         const float jumpProb = juce::jlimit (0.0f, 1.0f, p (ix.jump) * amen);
         const bool jump = candCount[(size_t) i] > 0 && rng.nextFloat() < jumpProb;
@@ -811,7 +849,8 @@ void BreakEngine::triggerPlayhead (int i, SampleSet& set, const SampleData* sd, 
             levelMul = juce::jlimit (0.0f, 2.0f, 1.0f + warpLevel * (pt.z - pt.hz) * 4.0f);
         }
 
-        double rate = syncRate (set, *vs);
+        const int vslot = slotOf (set, vs);
+        double rate = syncRate (set, *vs) * pitchF[(size_t) vslot];   // sample Pitch (both modes change the grain pitch)
         const double tickSrc = div * 60.0 / juce::jmax (1.0, bpmNow) * sr * rate; // source samples in one tick at 1x
 
         if (spray > 0.0f && (v > 0 || numVoices == 1))
@@ -842,7 +881,9 @@ void BreakEngine::triggerPlayhead (int i, SampleSet& set, const SampleData* sd, 
 
         GrainStart g;
         g.sample = vs;
-        g.slot = slotOf (set, vs);
+        g.slot = vslot;
+        g.lo = trimLoS[(size_t) vslot];
+        g.hi = trimHiS[(size_t) vslot];
         g.pos = vpos;
         g.rate = rate;
         g.gate = gate;
@@ -873,6 +914,8 @@ void BreakEngine::publish (SampleSet* set)
             vis->pts[(size_t) (j * F + 2)].store (pt.z, std::memory_order_relaxed);
             vis->pts[(size_t) (j * F + 3)].store (pt.glow, std::memory_order_relaxed);
             vis->pts[(size_t) (j * F + 4)].store ((float) pt.sample, std::memory_order_relaxed);
+            const bool inTrim = pt.start >= trimLoS[(size_t) pt.sample] && pt.start < trimHiS[(size_t) pt.sample];
+            vis->pts[(size_t) (j * F + 5)].store (inTrim ? 1.0f : 0.0f, std::memory_order_relaxed);
         }
         vis->numPoints.store (np);
     }

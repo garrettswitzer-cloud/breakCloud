@@ -51,6 +51,7 @@ static juce::AudioBuffer<float> makeBreak (double sr, double bpm)
 int runSensitivity();
 int runLoadingTests();
 int runRoutingTests();
+int runPlayTests();
 
 int main (int argc, char** argv)
 {
@@ -61,6 +62,8 @@ int main (int argc, char** argv)
         return runLoadingTests() == 0 ? 0 : 1;
     if (argc > 1 && juce::String (argv[1]) == "--route")
         return runRoutingTests() == 0 ? 0 : 1;
+    if (argc > 1 && juce::String (argv[1]) == "--play")
+        return runPlayTests() == 0 ? 0 : 1;
     constexpr double sr = 48000.0;
     constexpr int block = 256;
 
@@ -215,6 +218,10 @@ int main (int argc, char** argv)
     proc->apvts.state.setProperty ("cloudVisible", juce::SystemStats::getEnvironmentVariable ("BC_CLOUD", "1") != "0", nullptr);
     for (int i = 0; i < juce::SystemStats::getEnvironmentVariable ("BC_EXTRA", "0").getIntValue(); ++i)
         proc->setSlotFile (2 + i, i % 2 == 0 ? input : input2, true);
+    // BC_SET="smp1_start=20,smp2_pitch=-5" sets parameters (real values) for the picture
+    for (auto& kv : juce::StringArray::fromTokens (juce::SystemStats::getEnvironmentVariable ("BC_SET", ""), ",", ""))
+        if (auto* prm = proc->apvts.getParameter (kv.upToFirstOccurrenceOf ("=", false, false).trim()))
+            prm->setValueNotifyingHost (prm->convertTo0to1 (kv.fromFirstOccurrenceOf ("=", false, false).getFloatValue()));
     if (auto* ed = proc->createEditor())
     {
         std::unique_ptr<juce::AudioProcessorEditor> editor (dynamic_cast<juce::AudioProcessorEditor*> (ed));
@@ -235,7 +242,7 @@ int main (int argc, char** argv)
     const bool ok = ok4 && finite && rms > 0.005 && maxColl > 0.0f && maxMove > 0.001f
                     && maxVoicesSeen > 1 && maxModDelta > 0.05f && (loaded < 2 || slot2Played)
                     && playPtSeen > totalBlocks / 2 && lfo4Values.size() > 4 && fxPeak > 0.01f && fxPeak < 4.0f;
-    const int sensFails = runSensitivity() + runLoadingTests() + runRoutingTests();
+    const int sensFails = runSensitivity() + runLoadingTests() + runRoutingTests() + runPlayTests();
     std::printf (ok && sensFails == 0 ? "PASS\n" : "FAIL\n");
     return ok && sensFails == 0 ? 0 : 1;
 }

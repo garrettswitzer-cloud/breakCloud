@@ -18,7 +18,8 @@ namespace bc
 constexpr int kNumPlayheads = 4;
 constexpr int kNumMacros    = 8;
 constexpr int kNumLfos      = 4;
-constexpr int kNumSlots     = 16;   // mod matrix slots
+constexpr int kNumSlots     = 32;   // mod matrix slots
+constexpr int kNumSlotsV1   = 16;   // slots 1-16 are made in the original place in the layout; 17-32 are appended (v0.7)
 constexpr int kNumSamples   = 8;    // sample pool slots
 constexpr int kMaxVoices    = 8;    // grain voices per playhead
 constexpr int kMaxPoints    = 1024; // points per analysed sample
@@ -299,6 +300,21 @@ inline std::vector<FloatSpec> floatSpecs()
              "Level of this sample after its effects, including its delay and reverb tails. -36 dB is silent.");
     }
 
+    // ---- Added in v0.7 (keep at the end) ----
+    group = "samples_play";
+    for (int i = 0; i < kNumSamples; ++i)
+    {
+        const juce::String n = "S" + juce::String (i + 1) + " ";
+        add (smpId (i, "start"), n + "Start", 0.0f, 100.0f, 0.0f, "%", -1,
+             "Trim: where the playable part of this sample starts, in % of the file. The file does not change. "
+             "Playheads play only this part, and probes do not catch points outside it.");
+        add (smpId (i, "end"), n + "End", 0.0f, 100.0f, 100.0f, "%", -1,
+             "Trim: where the playable part of this sample ends, in % of the file. The file does not change.");
+        add (smpId (i, "pitch"), n + "Pitch", -24.0f, 24.0f, 0.0f, "st", -1,
+             "Playback pitch of this sample in semitones. Pitch Mode sets if the length changes too: "
+             "Varispeed: -12 st = twice as long. Keep length: the sample keeps its length (grain pitch shift).");
+    }
+
     return s;
 }
 
@@ -334,6 +350,7 @@ inline juce::StringArray fxAlgoNames()
     return { "1 F>D>T>Y>R", "2 D>F>T>Y>R", "3 Y>R>F>D>T", "4 F>D>Y>R>T",
              "5 R>Y>T>D>F", "6 F>D>T | Y>R", "7 dry | F>D | T>Y>R", "8 F | D | T | Y | R" };
 }
+inline juce::StringArray pitchModeNames() { return { "Varispeed", "Keep length" }; }
 inline juce::StringArray driveTypeNames() { return { "Soft", "Hard", "Fold", "Tube" }; }
 
 inline juce::StringArray filterTypeNames() { return { "Off", "Low-pass", "Band-pass", "High-pass" }; }
@@ -413,6 +430,10 @@ inline const std::map<juce::String, ParamMeta>& paramMetaMap()
             r[lfoId (i, "shProbe")] = { g, "Which playhead's probe the S&H reads." };
             r[lfoId (i, "sync")]  = { g, "Free = use Rate in Hz. Other values lock the LFO cycle to the beat." };
         }
+        for (int i = 0; i < kNumSamples; ++i)
+            r[smpId (i, "pitchMode")] = { "samples_play",
+                                          "Varispeed: pitch changes speed, so the sample gets shorter or longer (like a tape or Live's Re-Pitch). "
+                                          "Keep length: the grains change pitch, the sample keeps its length in beats." };
         for (int i = 0; i < kNumSlots; ++i)
         {
             r[slotId (i, "src")] = { "matrix", "Modulation source for this slot." };
@@ -502,7 +523,7 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
     const Def defs[] = { { SrcNone, "", 0.0f } };
     constexpr int numDefs = 0;
 
-    for (int i = 0; i < kNumSlots; ++i)
+    auto addSlot = [&] (int i)
     {
         const String n = "Mod " + String (i + 1);
         const bool hasDef = i < numDefs;
@@ -512,7 +533,9 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
                                                             destNames, hasDef ? destIndex (defs[i].dst) : 0));
         layout.add (std::make_unique<AudioParameterFloat> (ParameterID { slotId (i, "amt"), 1 }, n + " Amount",
                                                            NormalisableRange<float> (-1.0f, 1.0f), hasDef ? defs[i].amt : 0.0f));
-    }
+    };
+    for (int i = 0; i < kNumSlotsV1; ++i)
+        addSlot (i);
 
     // v0.6: per-sample and per-playhead effect switches (added last, so older parameters keep their positions)
     for (int b = 0; b < kNumFxBlocks; ++b)
@@ -524,6 +547,13 @@ inline juce::AudioProcessorValueTreeState::ParameterLayout createLayout()
             layout.add (std::make_unique<AudioParameterBool> (ParameterID { fxSwitchId ("ph" + String (i + 1), b), 1 },
                                                               "PH" + String (i + 1) + " FX " + fxBlockName (b), true));
     }
+
+    // v0.7: pitch mode per sample, and mod matrix slots 17-32
+    for (int i = 0; i < kNumSamples; ++i)
+        layout.add (std::make_unique<AudioParameterChoice> (ParameterID { smpId (i, "pitchMode"), 1 }, "S" + String (i + 1) + " Pitch Mode",
+                                                            pitchModeNames(), 0));
+    for (int i = kNumSlotsV1; i < kNumSlots; ++i)
+        addSlot (i);
     return layout;
 }
 } // namespace bc

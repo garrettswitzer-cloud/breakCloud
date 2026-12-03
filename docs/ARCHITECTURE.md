@@ -164,6 +164,27 @@ The audition voice uses the route (slot, sample mask). `vis.activeRoutes` and `v
 
 Note: a sample without switch changes still gets its own route. So with two samples and drive on, each sample drives its own chain. The sum of the drive outputs is not the same as the drive of the summed signal. This is intended: the Pre fader of one sample does not change the drive of the other.
 
+### 5.3 Trim and pitch
+
+`updateSlotPlay()` runs each chunk, after the matrix (Start, End and Pitch can be modulated). For each slot it sets:
+
+- `trimLo`, `trimHi`: Start and End as 0..1, in order, at least 1 % apart; `trimLoS`, `trimHiS`: the same in samples of the loaded file,
+- `pitchF` = 2^(Pitch / 12),
+- `varispeed` = Pitch Mode is Varispeed.
+
+Where they act:
+
+| Place | Effect |
+|---|---|
+| `loopBeatsOf (slot)` | Beats × (hi − lo), divided by `pitchF` in Varispeed. The sequence loop uses it. |
+| `onTick` | The sequence position is `trimLoS + inLoop / loopBeats × (trimHiS − trimLoS)`. |
+| `triggerPlayhead`, audition | Grain rate = `syncRate × pitchF × 2^(semis / 12)`. In Varispeed the grain speed equals the sequence speed. In Keep length the sequence speed stays and the grains are pitch-shifted. |
+| `GrainStart::lo / hi` | The voice wraps inside the trim. A start outside the trim (snapped onset, spray, reverse) is clamped to it. |
+| `updateProbes` | Points with `start` outside the trim are not caught. |
+| `publish` | Point field 5 (`pointFields` = 6) is 1 inside the trim. The cloud view dims the other points. |
+
+The UI reads the unmodulated Start and End for the trim handles in the sample view.
+
 ## 6. LFOs and cloud sample and hold
 
 `Lfo::setPhase()` and `advance()` return true when a new cycle starts. For the S&H and Smooth shapes, the engine then calls `hold()` with a value from `cloudSample()`:
@@ -182,9 +203,9 @@ If the probe holds no point, the LFO keeps its last value. Smooth glides from th
 
 The matrix uses the same model as the modulation matrix in Ableton Wavetable and Meld: a list of slots, each with a source, a destination and a bipolar amount.
 
-- 16 slots. Each slot has 3 host parameters: `Mod n Src`, `Mod n Dst`, `Mod n Amount`.
+- 32 slots. Each slot has 3 host parameters: `Mod n Src`, `Mod n Dst`, `Mod n Amount`. Slots 1–16 are in their old place in the layout; slots 17–32 (v0.7) are added at the end of the layout.
 - The engine adds `amount × source` to the **normalised** value of the destination. It then clamps the result to 0..1. Several slots can add to one destination.
-- Destinations: every float parameter (148 in total). The matrix amounts are not destinations, so the matrix cannot modulate itself.
+- Destinations: every float parameter (172 in total). The matrix amounts are not destinations, so the matrix cannot modulate itself.
 - Sources (29): LFO 1–4 (bipolar), Macro 1–8, Velocity, Note, Mod Wheel, Aftertouch, Pitch Bend, CC 20–23, Random (new value on each tick), Env Follow (the output level), Cloud Energy, Centroid X/Y, Collisions, Probe 1 X/Y.
 
 Because the slot amounts are host parameters, Ableton can automate the matrix. This gives two levels of modulation:
@@ -197,7 +218,7 @@ Code: `Source/engine/ModMatrix.h`, `Source/engine/Params.h`.
 
 ## 8. The parameter pool
 
-All values are in `Params.h`. In total there are 307 host parameters:
+All values are in `Params.h`. In total there are 387 host parameters:
 
 | Group | Count | Notes |
 |---|---|---|
@@ -217,7 +238,8 @@ All values are in `Params.h`. In total there are 307 host parameters:
 | Macros | 8 | Free values. Use them as matrix sources and map them in Ableton. |
 | LFOs | 4 × 5 | Rate, Shape, Sync, S&H Source, S&H Probe |
 | Clock | 4 | Quantize, Run Mode, Note Mode, Snap |
-| Matrix | 16 × 3 | |
+| Sample trim and pitch | 8 × 4 | S1–S8 Start, End (%), Pitch (st), Pitch Mode (choice: Varispeed, Keep length) |
+| Matrix | 32 × 3 | |
 
 Each parameter also has a **group** (the UI section it is in) and a **help text** (shown in the info bar). Both are in `Params.h`, next to the range.
 
@@ -295,7 +317,7 @@ The design follows patterns from plugins that show a lot of information:
 
 **Point inspector.** `CloudView::mouseMove` finds the nearest projected point within 7 px. It reads the immutable fields of that point (start, slice, home) from the processor's current `SampleSet`, and the live position from `VisualState`. It writes a title and help text to its own properties before the editor's hover listener runs, so the info bar shows the point. A click without a drag stores the point index in `auditionRequest`. The engine picks it up at the next chunk and plays the grain once on a separate voice (350 ms, original pitch). The audition goes through the effect chain.
 
-**Cloud on / off and split.** The editor keeps three UI properties in the plugin state: `cloudVisible`, `sampleShare` (the part of the left area for the sample view, 0.1 to 0.85) and the sample view's `sampleViewMode` and `sampleViewSlot`. A hidden `CloudView` stops its 60 fps timer (`visibilityChanged`). The engine does not change: physics and probes run whether the cloud is drawn or not.
+**Cloud on / off and split.** The editor keeps three UI properties in the plugin state: `cloudVisible`, `sampleShare` (the part of the left area for the sample view, 0.1 to 0.85) and the sample view's `sampleViewMode` and `sampleViewSlot`. A hidden `CloudView` stops its 60 fps timer (`visibilityChanged`). The views test their own visible flag (`isVisible()`), not `isShowing()`: they are made before the editor is on screen, when `isShowing()` is still false. The timer callbacks skip drawing while the editor is not on screen. The engine does not change: physics and probes run whether the cloud is drawn or not.
 
 **Sample view.** `SampleView` reads `slotInfo` (message thread) for peaks, onsets and names, and `VisualState` for the playing voices. Lanes have a minimum height of 40 px and scroll with the mouse wheel. Focus draws one sample at full size. A click on its waveform calls `pointAtPosition()` (the point whose grain contains that position) and auditions that point.
 
@@ -321,6 +343,6 @@ These are ideas for the next steps. The code does not do them yet.
 - **Drag-and-drop modulation.** Drag a source from the matrix onto a knob to make a slot (as in Vital and FabFilter).
 - **Cloud layouts per sample.** Offset each sample in depth, or give each sample its own small cube, so the probes can target one sample by position.
 - **Sample-aware notes.** Map MIDI octaves to sample slots.
-- **Mod matrix grid view.** Add a grid (sources × destinations) as a second view of the same 16 slots.
+- **Mod matrix grid view.** Add a grid (sources × destinations) as a second view of the same 32 slots.
 - **GPU cloud.** Move the drawing to OpenGL when the point count goes above about 5,000.
 - **MPE.** Use per-note pressure and slide as sources for the playhead that the note owns.

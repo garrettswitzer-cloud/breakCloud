@@ -11,7 +11,7 @@ namespace bc
 {
 struct VisualState
 {
-    static constexpr int pointFields = 5;  // x, y, z, glow, sample slot
+    static constexpr int pointFields = 6;  // x, y, z, glow, sample slot, inside the trim (1 / 0)
     static constexpr int probeFields = 7;  // x, y, catch radius, level, nearest candidate (-1 = none), candidate count, z
 
     VisualState()

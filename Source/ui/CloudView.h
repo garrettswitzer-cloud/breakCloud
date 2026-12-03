@@ -53,7 +53,8 @@ public:
             const auto s = project (x, y, z, &depth);
             const float size = (1.0f + 2.2f * z + 3.5f * glow) * depth;
             const auto base = multi ? col::sample (smp) : col::white;
-            const float heard = vis.slotAudible[(size_t) juce::jlimit (0, kNumSamples - 1, smp)].load() != 0 ? 1.0f : 0.25f;
+            const float inTrim = vis.pts[(size_t) (j * F + 5)].load (std::memory_order_relaxed) > 0.5f ? 1.0f : 0.2f;
+            const float heard = (vis.slotAudible[(size_t) juce::jlimit (0, kNumSamples - 1, smp)].load() != 0 ? 1.0f : 0.25f) * inTrim;
             g.setColour (base.withAlpha (juce::jlimit (0.04f, 1.0f, (0.15f + 0.7f * z + glow) * heard))
                              .interpolatedWith (col::head (0), juce::jlimit (0.0f, 1.0f, glow * 0.8f)));
             g.fillRect (s.x - size * 0.5f, s.y - size * 0.5f, size, size);
@@ -287,11 +288,13 @@ public:
     void mouseDoubleClick (const juce::MouseEvent&) override { yaw = 0.35f; pitch = 0.25f; }
 
     // No drawing work while the view is hidden (CLOUD off)
-    void visibilityChanged() override { if (isShowing()) startTimerHz (60); else stopTimer(); }
+    // Own visible flag (see SampleView): isShowing() is false while the editor is still being built
+    void visibilityChanged() override { if (isVisible()) startTimerHz (60); else stopTimer(); }
 
 private:
     void timerCallback() override
     {
+        if (! isShowing()) return;
         autoT += 1.0f / 60.0f;
         repaint();
     }

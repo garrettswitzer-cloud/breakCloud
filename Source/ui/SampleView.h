@@ -47,7 +47,9 @@ public:
         }
     }
 
-    void visibilityChanged() override { if (isShowing()) startTimerHz (30); else stopTimer(); }
+    // Use the own visible flag, not isShowing(): the view is made before the editor is on screen,
+    // and isShowing() is false then. (In 0.6 that stopped the timer, and the lanes only redrew on a click.)
+    void visibilityChanged() override { if (isVisible()) startTimerHz (30); else stopTimer(); }
 
     void paint (juce::Graphics& g) override
     {
@@ -76,6 +78,17 @@ public:
         const auto used = shownSlots();
         if (used.empty() || e.y < kHeader) return;
 
+        // Trim handles: drag the left or right edge of the playable part
+        dragSlot = -1;
+        if (const auto h = handleAt (e.getPosition(), used); h.slot >= 0)
+        {
+            dragSlot = h.slot;
+            dragId = smpId (h.slot, h.isEnd ? "end" : "start");
+            dragRect = h.wave;
+            if (auto* prm = proc.apvts.getParameter (dragId)) prm->beginChangeGesture();
+            return;
+        }
+
         if (effectiveMode (used) == 2)
         {
             const auto list = listArea();
@@ -95,9 +108,45 @@ public:
         if (lane >= 0) select (used[(size_t) lane]);
     }
 
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (dragSlot < 0) return;
+        if (auto* prm = proc.apvts.getParameter (dragId))
+        {
+            const float pct = juce::jlimit (0.0f, 100.0f, 100.0f * (float) (e.x - dragRect.getX()) / (float) juce::jmax (1, dragRect.getWidth()));
+            prm->setValueNotifyingHost (prm->convertTo0to1 (pct));
+        }
+        repaint();
+    }
+
+    void mouseUp (const juce::MouseEvent&) override
+    {
+        if (dragSlot >= 0)
+            if (auto* prm = proc.apvts.getParameter (dragId)) prm->endChangeGesture();
+        dragSlot = -1;
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override
+    {
+        const auto used = shownSlots();
+        setMouseCursor (handleAt (e.getPosition(), used).slot >= 0 ? juce::MouseCursor::LeftRightResizeCursor
+                                                                    : juce::MouseCursor::NormalCursor);
+    }
+
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         const auto used = shownSlots();
+        // Double-click on a trim handle resets it (0 % / 100 %)
+        if (const auto h = handleAt (e.getPosition(), used); h.slot >= 0)
+        {
+            if (auto* prm = proc.apvts.getParameter (smpId (h.slot, h.isEnd ? "end" : "start")))
+            {
+                prm->beginChangeGesture();
+                prm->setValueNotifyingHost (prm->getDefaultValue());
+                prm->endChangeGesture();
+            }
+            return;
+        }
         if (effectiveMode (used) != 2 && laneAt (e.y, used) >= 0) setMode (2);
     }
 
@@ -108,7 +157,66 @@ public:
     }
 
 private:
-    static constexpr int kHeader = 24, kMinLane = 40, kListW = 180;
+    static constexpr int kHeader = 24, kMinLane = 40, kListW = 180, kGrab = 5;
+
+    float rawValue (const juce::String& id) const
+    {
+        auto* v = proc.apvts.getRawParameterValue (id);
+        return v != nullptr ? v->load() : 0.0f;
+    }
+
+    /** Trim of a slot as fractions of the file (unmodulated values, ordered). */
+    std::pair<float, float> trimOf (int slot) const
+    {
+        float a = rawValue (smpId (slot, "start")) * 0.01f, b = rawValue (smpId (slot, "end")) * 0.01f;
+        if (b < a) std::swap (a, b);
+        return { a, b };
+    }
+
+    /** The waveform rectangle of a slot in the current mode (empty if it is not on screen). */
+    juce::Rectangle<int> waveRect (int slot, const std::vector<int>& used) const
+    {
+        if (effectiveMode (used) == 2)
+            return slot == selected ? focusWaveArea().withTrimmedBottom (9) : juce::Rectangle<int>();
+        const auto area = body();
+        const int lh = laneHeight (used);
+        for (size_t lane = 0; lane < used.size(); ++lane)
+            if (used[lane] == slot)
+                return juce::Rectangle<int> (area.getX(), area.getY() + (int) lane * lh - scroll, area.getWidth(), lh)
+                           .withTrimmedLeft (130).reduced (2, 3);
+        return {};
+    }
+
+    struct Handle { int slot = -1; bool isEnd = false; juce::Rectangle<int> wave; };
+
+    Handle handleAt (juce::Point<int> pt, const std::vector<int>& used) const
+    {
+        for (int s : used)
+        {
+            if (proc.slotInfo[(size_t) s].missing) continue;
+            const auto w = waveRect (s, used);
+            if (w.isEmpty() || ! w.expanded (kGrab, 0).contains (pt)) continue;
+            const auto [a, b] = trimOf (s);
+            const float xa = (float) w.getX() + a * (float) w.getWidth(), xb = (float) w.getX() + b * (float) w.getWidth();
+            const float da = std::abs ((float) pt.x - xa), db = std::abs ((float) pt.x - xb);
+            if (juce::jmin (da, db) <= (float) kGrab) return { s, db < da, w };
+        }
+        return {};
+    }
+
+    /** "16 beats" or "16 beats, plays 8.0" when trim or Varispeed pitch change the loop length. */
+    juce::String loopText (int slot) const
+    {
+        const int beats = proc.slotBeats[(size_t) slot].load();
+        const auto [a, b] = trimOf (slot);
+        const float st = rawValue (smpId (slot, "pitch"));
+        const bool vari = rawValue (smpId (slot, "pitchMode")) < 0.5f;
+        const double loop = beats * (b - a) / (vari ? std::pow (2.0, st / 12.0) : 1.0);
+        juce::String t = juce::String (beats) + " beats";
+        if (std::abs (loop - beats) > 0.01) t << ", plays " << juce::String (loop, 2);
+        if (std::abs (st) > 0.01f) t << "   " << (st > 0 ? "+" : "") << juce::String (st, 1) << " st " << (vari ? "vari" : "keep");
+        return t;
+    }
 
     /** List row height: 24 px, smaller (down to 14 px) when many samples must fit. */
     int listRow (size_t n) const { return juce::jlimit (14, 24, listArea().getHeight() / juce::jmax (1, (int) n)); }
@@ -234,6 +342,21 @@ private:
                 g.setColour (col::head (i).withAlpha (v == 0 ? 1.0f : 0.55f));
                 g.fillRect (r.getX() + pos * r.getWidth(), r.getY(), v == 0 ? (big ? 2.0f : 1.5f) : 1.0f, r.getHeight());
             }
+
+        // Trim: dim the parts outside Start..End, and draw the two handles
+        const auto [a, b] = trimOf (slot);
+        const float xa = r.getX() + a * r.getWidth(), xb = r.getX() + b * r.getWidth();
+        g.setColour (col::bg.withAlpha (0.7f));
+        g.fillRect (r.getX(), r.getY(), xa - r.getX(), r.getHeight());
+        g.fillRect (xb, r.getY(), r.getRight() - xb, r.getHeight());
+        if (a > 0.0f || b < 1.0f)
+        {
+            g.setColour (col::white.withAlpha (0.8f));
+            g.fillRect (xa - 0.5f, r.getY(), 1.0f, r.getHeight());
+            g.fillRect (xb - 0.5f, r.getY(), 1.0f, r.getHeight());
+            g.fillRect (xa, r.getY(), 4.0f, 2.0f);
+            g.fillRect (xb - 4.0f, r.getY(), 4.0f, 2.0f);
+        }
     }
 
     void paintLanes (juce::Graphics& g, const std::vector<int>& used)
@@ -263,11 +386,13 @@ private:
             g.drawText ("S" + juce::String (s + 1) + " " + proc.slotInfo[(size_t) s].name, label.withTrimmedLeft (10).removeFromTop (14),
                         juce::Justification::centredLeft, true);
             const int nv = activeVoices (s);
-            if (nv > 0)
+            juce::String sub = nv > 0 ? juce::String (nv) + (nv == 1 ? " voice" : " voices") : juce::String();
+            if (const float st = rawValue (smpId (s, "pitch")); std::abs (st) > 0.01f)
+                sub << (sub.isEmpty() ? "" : "  ") << (st > 0 ? "+" : "") << juce::String (st, 1) << " st";
+            if (sub.isNotEmpty())
             {
                 g.setColour (col::dim);
-                g.drawText (juce::String (nv) + (nv == 1 ? " voice" : " voices"), label.withTrimmedLeft (10).withTrimmedTop (14).removeFromTop (12),
-                            juce::Justification::centredLeft);
+                g.drawText (sub, label.withTrimmedLeft (10).withTrimmedTop (14).removeFromTop (12), juce::Justification::centredLeft);
             }
             drawWave (g, r.withTrimmedLeft (130).reduced (2, 3).toFloat(), s, false);
         }
@@ -322,7 +447,7 @@ private:
         g.setColour (col::text);
         g.setFont (mono (10.0f, true));
         g.drawText ("S" + juce::String (selected + 1) + "  " + info.name + "   " + juce::String (info.seconds, 2) + " s   "
-                        + juce::String (proc.slotBeats[(size_t) selected].load()) + " beats   "
+                        + loopText (selected) + "   "
                         + juce::String ((int) info.onsetsNorm.size()) + " slices   " + juce::String (info.cloudPoints) + " points",
                     wave.getX(), wave.getY() - 14, wave.getWidth(), 12, juce::Justification::centredLeft, true);
 
@@ -345,11 +470,14 @@ private:
         }
     }
 
-    void timerCallback() override { repaint(); }
+    void timerCallback() override { if (isShowing()) repaint(); }
 
     BreakCloudProcessor& proc;
     std::array<juce::TextButton, 3> modeButtons;
     int mode = 0, selected = 0, scroll = 0;
+    int dragSlot = -1;
+    juce::String dragId;
+    juce::Rectangle<int> dragRect;
 };
 
 //==============================================================================

@@ -61,7 +61,7 @@ target_link_libraries(breakCloud
 option(BREAKCLOUD_TESTS "Build the headless engine test" OFF)
 if(BREAKCLOUD_TESTS)
     juce_add_console_app(breakCloudTest PRODUCT_NAME "breakCloudTest")
-    target_sources(breakCloudTest PRIVATE tests/EngineTest.cpp tests/SensitivityTest.cpp tests/LoadingTest.cpp tests/RoutingTest.cpp
+    target_sources(breakCloudTest PRIVATE tests/EngineTest.cpp tests/SensitivityTest.cpp tests/LoadingTest.cpp tests/RoutingTest.cpp tests/PlayTest.cpp
         Source/PluginProcessor.cpp Source/PluginEditor.cpp
         Source/engine/BreakEngine.cpp Source/engine/SampleAnalysis.cpp)
     target_include_directories(breakCloudTest PRIVATE Source)
